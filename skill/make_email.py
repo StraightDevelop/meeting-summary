@@ -20,6 +20,8 @@ from urllib.parse import unquote
 
 IMG = re.compile(r'(<img\b[^>]*?\bsrc=")([^":]+)(")', re.I)  # relative paths only: skips http:, data:, cid:
 TITLE = re.compile(r"<title>(.*?)</title>", re.I | re.S)
+FONT = re.compile(r',url\("file:[^"]+"\)', re.I)  # the path to an installed font file (report.py font_css)
+PREVIEW = re.compile(r"<!--preview-->.*?<!--/preview-->\n?", re.S)  # same marker as report.py: preview-only parts
 
 
 def local_image(html_path: Path, rel: str) -> Path:
@@ -30,7 +32,9 @@ def local_image(html_path: Path, rel: str) -> Path:
 
 
 def standalone(html_path: Path) -> int:
-    """Inline every local <img> as a data: URI so the single .html file can be attached/forwarded."""
+    """Inline every local <img> as a data: URI so the single .html file can be attached/forwarded. Returns the number
+    of images. Font files are never copied in (a font's license may not allow it, and it may not be ours to share):
+    the path to this PC's font file is dropped, the installed font's name stays, so a reader who has it sees it."""
     src = html_path.read_text(encoding="utf-8")
     n = 0
 
@@ -41,7 +45,7 @@ def standalone(html_path: Path) -> int:
         mime = mimetypes.guess_type(img.name)[0] or "image/jpeg"
         return f"{m.group(1)}data:{mime};base64,{base64.b64encode(img.read_bytes()).decode()}{m.group(3)}"
 
-    html_path.write_text(IMG.sub(to_data, src), encoding="utf-8")
+    html_path.write_text(FONT.sub("", IMG.sub(to_data, src)), encoding="utf-8")
     return n
 
 
@@ -53,7 +57,7 @@ def build(html_path: Path, attach: list[Path] = ()) -> bytes:
         cids.setdefault(m.group(2), make_msgid())
         return f"{m.group(1)}cid:{cids[m.group(2)][1:-1]}{m.group(3)}"
 
-    body = IMG.sub(to_cid, src)
+    body = IMG.sub(to_cid, PREVIEW.sub("", src))  # the "Fictional sample / Subject:" bar is for the preview only
     title = TITLE.search(src)
     msg = EmailMessage()
     msg["Subject"] = html.unescape(title.group(1).strip()) if title else html_path.stem
@@ -65,8 +69,9 @@ def build(html_path: Path, attach: list[Path] = ()) -> bytes:
         img = local_image(html_path, rel)
         subtype = {"jpg": "jpeg"}.get(img.suffix[1:].lower(), img.suffix[1:].lower())
         html_part.add_related(img.read_bytes(), "image", subtype, cid=cid, filename=img.name)
-    for f in attach:
-        msg.add_attachment(f.read_bytes(), "text", "html", filename=f.name)
+    for f in attach:  # the MIME type follows the file: the report PDF goes out as application/pdf
+        main_t, _, sub_t = (mimetypes.guess_type(f.name)[0] or "application/octet-stream").partition("/")
+        msg.add_attachment(f.read_bytes(), main_t, sub_t, filename=f.name)
     return msg.as_bytes(policy=SMTP)
 
 
@@ -97,13 +102,25 @@ if __name__ == "__main__":
             (d / "f x" / "a.jpg").write_bytes(b"\xff\xd8fake")
             (d / "s.html").write_text('<title>สรุป &amp; Budget</title><img src="f%20x/a.jpg"><img src="f%20x/a.jpg">'
                                       '<img src="https://x/y.png">', encoding="utf-8")
-            raw = build(d / "s.html", attach=[d / "s.html", d / "f x" / "a.jpg"])
+            (d / "r.pdf").write_bytes(b"%PDF-1.4 fake")
+            raw = build(d / "s.html", attach=[d / "s.html", d / "f x" / "a.jpg", d / "r.pdf"])
             assert standalone(d / "s.html") == 2
             inlined = (d / "s.html").read_text(encoding="utf-8")
             assert inlined.count("data:image/jpeg;base64,") == 2 and "https://x/y.png" in inlined
             assert standalone(d / "s.html") == 0  # idempotent: data: URIs are skipped
+            (d / "font.html").write_text(f'<style>@font-face{{src:local("F"),url("{(d / "f x.ttf").as_uri()}");size-adjust:130%}}</style>',
+                                         encoding="utf-8")
+            standalone(d / "font.html")
+            font = (d / "font.html").read_text(encoding="utf-8")
+            assert 'src:local("F");size-adjust' in font and "file:" not in font and "base64" not in font
+            (d / "m.html").write_text("<title>t</title><!--preview--><p>PREVIEWBAR</p><!--/preview-->\n<p>BODY</p>", encoding="utf-8")
+            from email import message_from_bytes
+            from email.policy import default
+            sent = message_from_bytes(build(d / "m.html"), policy=default).get_body(("html",)).get_content()
+            assert "BODY" in sent and "PREVIEWBAR" not in sent  # the sample bar never goes out in the mail
         assert b"X-Unsent: 1" in raw
         assert b'filename="s.html"' in raw and b'filename="a.jpg"' in raw and b"multipart/mixed" in raw
+        assert b"Content-Type: application/pdf" in raw and b'filename="r.pdf"' in raw
         assert raw.count(b"Content-ID:") == 1  # same image used twice -> attached once
         assert b"https://x/y.png" in raw and b"f%20x/a.jpg" not in raw.split(b"Content-ID")[0]
         print("selftest ok")
