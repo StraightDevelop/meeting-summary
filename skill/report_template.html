@@ -223,7 +223,7 @@ footer{font-size:13px;color:var(--muted);padding-top:16px;margin-top:28px;border
   .dir{break-before:avoid}                 /* ทิศทาง never starts a page alone */
   /* no list leaves one item alone at the top or bottom of a page (keeping a whole list together pushes boxes onto a new page) */
   :is(ol.dec,ol.q,ul.facts,ol.parts)>li:nth-child(2),:is(ol.dec,ol.q,ul.facts,ol.parts)>li:last-child{break-before:avoid}
-  .src{break-before:avoid;break-after:avoid}
+  .src{break-before:avoid}                 /* a source line stays with what it sources; a break after it is fine (else a long chain moves to the next page) */
   tr,figure,dl.profile,ul.facts>li,ol.dec li,ol.q li,.kpis,.dir,.note,.risks div,ol.parts>li,.urgent,.ask,.takeaway{break-inside:avoid}
   thead{display:table-header-group}
   a{text-decoration:none}
