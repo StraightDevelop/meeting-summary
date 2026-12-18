@@ -223,6 +223,9 @@ footer{font-size:13px;color:var(--muted);padding-top:16px;margin-top:28px;border
   thead{display:table-header-group}
   a{text-decoration:none}
 }
+/* Lines that hide overflow (strip, contents) get room for Thai marks stacked above the letters (ปั้น, กี้):
+   a tight line box cuts off the tone mark. */
+.strip b{line-height:1.75;margin:2px 0 0} .strip small{line-height:1.7} .toc a{line-height:1.6;padding-top:4px;padding-bottom:4px}
 /* action table: the task gets the room */
 .acts th:nth-child(1){width:13%} .acts th:nth-child(2){width:47%} .acts th:nth-child(3){width:17%} .acts th:nth-child(4){width:23%}
 {{FONT_FACE}}
