@@ -77,7 +77,11 @@ ML = {  # mail labels; the mail's own words (greeting name, thanks, points) come
                more="อีก {n} รายการอยู่ในรายงานที่แนบ"),
 }
 PREVIEW = re.compile(r"<!--preview-->.*?<!--/preview-->\n?", re.S)  # shown in the preview HTML only, never in the .eml
-MAIL_WORDS_NEVER = re.compile(r"^\s*hi\b|hope you are doing well|hope this (e-?mail|message) finds you|\baligned\b", re.I | re.M)
+# Recap mail only (user, 18 Dec 2026): it opens "Dear <name>," (Thai: "เรียน <name>,") and then thanks the reader for their
+# time, with no "Hi" and no "I hope you are doing well". Other mail keeps the group rule ("Dear <name>," then "I hope you are
+# doing well."), so these stay private to recap_mail_problems() and no other mail tool uses them.
+_RECAP_OPENER = re.compile(r"\s*(?:Dear|เรียน)[ \t\xa0]+[^,\s][^,\n]*,")
+_RECAP_WORDS_NEVER = re.compile(r"^\s*hi\b|hope you are doing well|hope this (e-?mail|message) finds you|\baligned\b", re.I | re.M)
 UK_SPELLING = re.compile(r"\b(?:apologis|organis|prioritis|finalis|recognis|realis|summaris|utilis|authoris)\w*"
                          r"|\b(?:colour|favour|behaviour|centre|cheque|programme|labour)s?\b|\bcancell(?:ed|ing)\b", re.I)
 
@@ -621,10 +625,13 @@ class Meeting:
         return out
 
 
-def mail_problems(mail_html: str) -> list[str]:
-    """The user's mail rules that a writer can break: never "Hi", "I hope you are doing well" or "aligned"."""
-    body = re.sub(r"<[^>]+>", " ", html.unescape(PREVIEW.sub("", mail_html)))
-    return ([f"mail says {m.group(0).strip()!r}" for m in MAIL_WORDS_NEVER.finditer(body)]
+def recap_mail_problems(mail_html: str) -> list[str]:
+    """The user's recap mail rules that a writer can break: open with "Dear <name>,"; never "Hi", "I hope you are doing
+    well" or "aligned"; American spelling. For the recap mail only (see _RECAP_WORDS_NEVER)."""
+    page = re.sub(r"(?is)<!--.*?-->|<head\b.*?</head>", " ", PREVIEW.sub("", mail_html))
+    body = html.unescape(re.sub(r"<[^>]+>", " ", page))
+    opener = [] if _RECAP_OPENER.match(body) else ['recap mail does not open with "Dear <name>,"']
+    return (opener + [f"mail says {m.group(0).strip()!r}" for m in _RECAP_WORDS_NEVER.finditer(body)]
             + [f"mail says {m.group(0)!r}: use American spelling" for m in UK_SPELLING.finditer(body)])
 
 
@@ -710,8 +717,8 @@ def build(src: Path, out: Path | None = None, stem: str | None = None, pdf: bool
     files["plain"].write_text(m.plain(), encoding="utf-8")
     mail = m.mail(font or s.get("mail_font", MAIL_FONT), s.get("mail_size_pt", MAIL_PT))
     files["mail"].write_text(mail, encoding="utf-8")
-    for p in mail_problems(mail):
-        print(f"WARNING: {p} (the user's mail rule: never use it)")
+    for p in recap_mail_problems(mail):
+        print(f"WARNING: {p} (the user's recap mail rule)")
     for p in m.gaps():
         print(f"WARNING: {p}")
     made = to_pdf(files["detailed"], out / f"{stem}_report.pdf") if pdf else None
@@ -828,8 +835,15 @@ def selftest():
     mail = m.mail("Arial", 10)
     assert "{{" not in mail and "<title>Meeting Recap: ทดสอบ &lt;x&gt;</title>" in mail and "font-size:14pt" in mail
     assert "Dear Khun A," in mail and mail.count("To be confirmed") == 3 and "<th" in mail
-    assert not mail_problems(mail) and mail_problems("<p>Hi team,</p><p>We are aligned.</p>") == ["mail says 'Hi'", "mail says 'aligned'"]
-    assert mail_problems("<p>We apologise.</p>") == ["mail says 'apologise': use American spelling"]
+    assert not recap_mail_problems(mail) and recap_mail_problems("<p>Hi team,</p><p>We are aligned.</p>") == [
+        'recap mail does not open with "Dear <name>,"', "mail says 'Hi'", "mail says 'aligned'"]
+    assert recap_mail_problems("<p>Dear Khun A,</p><p>I hope you are doing well.</p>") == ["mail says 'hope you are doing well'"]
+    assert recap_mail_problems("<p>Dear Khun A,</p><p>We apologise.</p>") == ["mail says 'apologise': use American spelling"]
+    assert recap_mail_problems("<p>Dear ,</p><p>Thank you for your time.</p>") == ['recap mail does not open with "Dear <name>,"']
+    th = Meeting({**d, "mail": {**d["mail"], "lang": "th", "to": "คุณเอ", "thanks": "ขอบคุณที่สละเวลา"}}).mail()
+    assert "เรียน คุณเอ," in th and not recap_mail_problems(th)
+    assert recap_mail_problems(Meeting({**d, "mail": {**d["mail"], "to": ""}}).mail()) == ['recap mail does not open with "Dear <name>,"']
+    assert "hope you are doing well" not in (HERE / "make_email.py").read_text(encoding="utf-8").lower()  # recap-only rule
     assert "<!--preview-->" in mail and "Fictional sample" in mail and "Fictional sample" not in PREVIEW.sub("", mail)
     assert m.left_out() == 0 and "more action" not in mail and m.gaps() == []  # no next_steps given: every action is used
     short = Meeting({**d, "mail": {**d["mail"], "next_steps": [{"action": "one"}]}, "topics": [{**d["topics"][0], "direction": ""}]})

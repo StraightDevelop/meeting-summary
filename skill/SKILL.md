@@ -145,8 +145,10 @@ Reader rules (approved by the user 2026-11-20; still in force):
   (`"due": "ก่อน 8 ม.ค."`, not `"8 ม.ค."`). A deadline is never turned into a different date or a different kind of date.
 
 ### The recap mail (`mail`; the user's rules, follow exactly)
-- Subject: `Meeting Recap: <topic>` (report.py adds "Meeting Recap: "). Greeting `Dear <name>,` then thank them for their time.
-- Never "Hi", "I hope you are doing well" or "aligned" (report.py warns). English mail uses American spelling (apologize, organize).
+- Subject: `Meeting Recap: <topic>` (report.py adds "Meeting Recap: "). Opens `Dear <name>,` (Thai: `เรียน <name>,`; `to`
+  must name the reader), then `thanks` thanks them for their time.
+- Recap mail only (user, 18 Dec 2026): never "Hi", "I hope you are doing well" or "aligned" (report.py warns). Other mail
+  keeps the usual rule (`Dear <name>,` then "I hope you are doing well."). English mail uses American spelling (apologize, organize).
 - Short `key_points`, then numbered `sections` with bold labels; readable in 5 minutes. Closing **Next steps** table
   (# | Action | Owner | Timeline); a missing owner or date shows as "To be confirmed".
 - **Next steps = every action in the report**, same count and order, same owner and deadline wording (in English). Never
