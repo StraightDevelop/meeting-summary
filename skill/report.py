@@ -1,7 +1,9 @@
 """Meeting report: one meeting JSON in, the full report (HTML + PDF), the plain copy and the recap mail out.
 
-Usage: report.py <meeting.json> [--out DIR] [--stem NAME] [--no-pdf] [--mail-font NAME]
+Usage: report.py <meeting.json> [--out DIR] [--stem NAME] [--no-pdf] [--mail-font NAME] [--font NAME]
        report.py --selftest
+--font (or "report_font" in settings.local.json, or "font" in the JSON) puts an installed font first for this report;
+without it the report uses the bundled IBM Plex Sans Thai (headings) and IBM Plex Sans Thai Looped (body) from fonts/.
 Writes, next to the JSON (or in --out), with <stem> = the JSON's name without "_meeting":
   <stem>_detailed.html   full report, opened in a browser (report_template.html)
   <stem>_report.pdf      the same report as an A4 PDF (headless Edge or Chrome, no paid service)
@@ -18,6 +20,7 @@ import json
 import os
 import re
 import shutil
+from difflib import SequenceMatcher
 import subprocess
 import sys
 import tempfile
@@ -28,21 +31,31 @@ HERE = Path(__file__).resolve().parent
 SETTINGS = HERE / "settings.local.json"  # optional, never in git: {"mail_font": "...", "mail_size_pt": 14}
 MAIL_FONT, MAIL_PT = "Arial", 14  # a font every PC and Mac has; the mail is never smaller than 14 pt
 MAX_TOPIC_COLORS = 5
+# The report's fonts: IBM Plex Sans Thai for headings, IBM Plex Sans Thai Looped for body text (SIL OFL 1.1, the original
+# files from github.com/IBM/plex, unmodified; license in fonts/LICENSE.txt). A font installed on the PC can go first.
+FONTS = HERE / "fonts"
+FACES = (("IBM Plex Sans Thai", 600, "IBMPlexSansThai-SemiBold"), ("IBM Plex Sans Thai", 700, "IBMPlexSansThai-Bold"),
+         ("IBM Plex Sans Thai Looped", 400, "IBMPlexSansThaiLooped-Regular"),
+         ("IBM Plex Sans Thai Looped", 600, "IBMPlexSansThaiLooped-SemiBold"))
+FALLBACK = "'Leelawadee UI','Thonburi','Tahoma',sans-serif"
+THAI_MARKS = re.compile("[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E]")  # vowels and tone marks above or below: no width of their own
+REPEAT_MIN = 12  # characters an ask shares with a blank action's task before it counts as asking the same thing twice
+STRIP_MAX = {"short": 14, "story": 24}  # visible Thai characters that fit one line of an A4 strip box
 PRIORITY = ("critical", "high", "medium")
 TYPES = {"th": {"visit": "เยี่ยมลูกค้า / ลงพื้นที่", "finance": "งบประมาณ / การเงิน", "project": "ติดตามโครงการ",
                 "strategy": "กลยุทธ์", "general": "ประชุมทีม"},
          "en": {"visit": "Customer / field visit", "finance": "Budget / finance", "project": "Project follow-up",
                 "strategy": "Strategy", "general": "Team meeting"}}
 L = {
-    "th": dict(report="รายงานการประชุม", toc="สารบัญ", sample="ตัวอย่างสมมติ", purpose="วัตถุประสงค์", date="วันที่", time="เวลา",
+    "th": dict(report="รายงานการประชุม", toc="สารบัญ", sample="ตัวอย่างสมมติ", purpose="วัตถุประสงค์", date="วันที่", time="เวลา", next_meeting="ประชุมครั้งต่อไป",
                who="ผู้เข้าร่วม", source="ที่มา", strip="เรื่องราวของการประชุม", summary="บทสรุปผู้บริหาร",
                urgent="ต้องทำด่วน", decisions="การตัดสินใจและสิ่งที่ต้องทำ", decided="สิ่งที่ตัดสินใจแล้ว",
                none_decided="ยังไม่มีการตัดสินใจ", actions="สิ่งที่ต้องทำ", pri="ความเร่งด่วน", task="งาน", owner="ผู้รับผิดชอบ",
                due="กำหนดเสร็จ", blank="ต้องถามเพิ่ม", ask="ยังต้องถาม", no_owner="ใครรับผิดชอบ", no_due="เสร็จเมื่อไหร่",
                direction="ทิศทาง", risks="ความเสี่ยง", questions="คำถามที่ยังค้าง", topic="หัวข้อ", section="ส่วนที่",
-               pri_note="ระดับความเร่งด่วนเป็นข้อเสนอของผู้สรุป", lv_high="สูง", lv_medium="กลาง", lv_low="ต่ำ",
+               pri_note="ระดับความเร่งด่วนเป็นข้อเสนอของผู้สรุป", lv_high="High", lv_medium="Medium", lv_low="Low",
                labels={"critical": "Critical", "high": "High", "medium": "Medium"}),
-    "en": dict(report="Meeting report", toc="Contents", sample="Fictional sample", purpose="Purpose", date="Date", time="Time",
+    "en": dict(report="Meeting report", toc="Contents", sample="Fictional sample", purpose="Purpose", date="Date", time="Time", next_meeting="Next meeting",
                who="Attendees", source="Source", strip="The meeting in brief", summary="Executive summary",
                urgent="Urgent", decisions="Decisions and actions", decided="Decided", none_decided="No decision yet",
                actions="Actions", pri="Priority", task="Action", owner="Owner", due="Due", blank="To be confirmed",
@@ -64,6 +77,10 @@ MAIL_WORDS_NEVER = re.compile(r"^\s*hi\b|hope you are doing well|hope this (e-?m
 UK_SPELLING = re.compile(r"\b(?:apologis|organis|prioritis|finalis|recognis|realis|summaris|utilis|authoris)\w*"
                          r"|\b(?:colour|favour|behaviour|centre|cheque|programme|labour)s?\b|\bcancell(?:ed|ing)\b", re.I)
 
+# Thai has no spaces, and browsers break some words in the middle (สต็ / อก): these stay on one line.
+KEEP_WHOLE = re.compile("(สต็อก|สต๊อก|สต็อค|ล็อต|ออเดอร์|ล่วงหน้า|สิ่งที่ต้องทำ|แพ็กเกจ|โปรเจกต์|โปรเจ็กต์|ซัพพลายเออร์|เวนเดอร์|ดีลเลอร์|อัปเดต"
+                        "|เดดไลน์|ฟีดแบ็ก|คอนเฟิร์ม|มาร์จิ้น|มาร์จิน|แคมเปญ|แบรนด์|บัดเจ็ต|โลจิสติกส์|โคเวิร์กกิ้ง)")
+
 
 def esc(s) -> str:
     return html.escape(str(s if s is not None else ""), quote=True)
@@ -73,7 +90,25 @@ def text(s) -> str:
     """Escaped text with the two allowed marks: **bold** and !!red!!."""
     t = esc(s)
     t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
-    return re.sub(r"!!(.+?)!!", r'<span class="down">\1</span>', t)
+    t = re.sub(r"!!(.+?)!!", r'<span class="down">\1</span>', t)
+    t = re.sub(r"(?<=\d) (?=[^\s\d<])", "&nbsp;", t)  # a number stays with the word after it ("3 รอบ", "21 ธ.ค.")
+    return KEEP_WHOLE.sub(r'<span class="nb">\1</span>', t)
+
+
+def font_css(font: str | None = None) -> dict:
+    """@font-face rules for the bundled fonts, and the heading / body font stacks (an installed `font` goes first)."""
+    faces = "\n".join(f'@font-face{{font-family:"{fam}";font-weight:{w};font-style:normal;font-display:swap;'
+                      f'src:local("{name}"),url("{(FONTS / (name + ".woff2")).as_uri()}") format("woff2")}}'
+                      for fam, w, name in FACES if (FONTS / (name + ".woff2")).exists())
+    name = re.sub(r"[^\w .-]", "", font or "").strip()  # a font name only: no quotes or CSS
+    first = f"'{name}'," if name else ""
+    return {"FONT_FACE": faces, "FONT_H": f"{first}'IBM Plex Sans Thai',{FALLBACK}",
+            "FONT_B": f"{first}'IBM Plex Sans Thai Looped','IBM Plex Sans Thai',{FALLBACK}"}
+
+
+def tlen(s) -> int:
+    """Visible length of Thai text: marks above and below a letter take no space of their own."""
+    return len(THAI_MARKS.sub("", no_marks(s or "")))
 
 
 def plain_marks(s) -> str:
@@ -115,6 +150,10 @@ class Meeting:
                 out.append(f"{no_marks(a.get('task'))}: {' / '.join(miss)}?")
         return out + list(self.d.get("still_to_ask") or [])
 
+    def sources(self) -> list[str]:
+        s = self.d.get("sources") or []
+        return [s] if isinstance(s, str) else s
+
     def tag(self, topic_id) -> str:
         n = self.color.get(topic_id)
         t = next((t for t in self.topics if t["id"] == topic_id), None)
@@ -125,9 +164,10 @@ class Meeting:
         d, l = self.d, self.l
         kind = TYPES[self.lang].get(d.get("type"), d.get("type") or "")
         sample = f'<span class="sample">{esc(l["sample"])}</span>' if d.get("sample") else ""
-        meta = [(l["date"], d.get("date")), (l["time"], d.get("time")), (l["who"], ", ".join(d.get("attendees") or [])),
-                (l["source"], d.get("source"))]
-        pills = "".join(f"<span>{esc(k)} <b>{esc(v)}</b></span>" for k, v in meta if v)
+        who = ", ".join(f'<span class="nb">{esc(a)}</span>' if len(a) <= 40 else esc(a) for a in d.get("attendees") or [])
+        meta = [(l["date"], esc(d.get("date"))), (l["time"], esc(d.get("time"))), (l["next_meeting"], esc(d.get("next_meeting"))),
+                (l["who"], who), (l["source"], esc(d.get("source")))]
+        pills = "".join(f"<span>{esc(k)} <b>{v}</b></span>" for k, v in meta if v)
         purpose = f'<p class="purpose"><b>{esc(l["purpose"])}:</b> {text(d["purpose"])}</p>' if d.get("purpose") else ""
         return (f'<header class="mast"><div class="kicker">{esc(l["report"])}{" · " + esc(kind) if kind else ""}{sample}</div>\n'
                 f'<h1>{text(d.get("title"))}</h1>\n{purpose}\n<div class="meta">{pills}</div></header>')
@@ -142,6 +182,7 @@ class Meeting:
         return f'<nav class="strip" aria-label="{esc(self.l["strip"])}">{boxes}</nav>'
 
     def section(self, sid, no, title, body, cls="", band="", unit="") -> str:
+        no = no.split(" · ")[0] if no.endswith(f" · {title}") else no  # the label would only repeat the title
         u = f'<span class="unit">{esc(unit)}</span>' if unit else ""
         return (f'<section id="{esc(sid)}" class="{cls}"><div class="band {band}"><span class="no">{esc(no)}</span>'
                 f'<h2>{text(title)}</h2>{u}</div>\n<div class="body">{body}</div></section>')
@@ -170,9 +211,9 @@ class Meeting:
             blank = f'<span class="blank">{esc(l["blank"])}</span>'
             rows = "".join(f'<tr><td><span class="pri {esc(a.get("priority", "medium"))}">'
                            f'{esc(l["labels"].get(a.get("priority"), a.get("priority") or ""))}</span></td>'
-                           f'<td>{text(a.get("task"))}{self.tag(a.get("topic"))}</td><td>{esc(a["owner"]) if a.get("owner") else blank}</td>'
-                           f'<td class="due">{esc(a["due"]) if a.get("due") else blank}</td></tr>' for a in self.actions)
-            body += (f"<h3>{esc(l['actions'])}</h3><div class=\"tbl\"><table><thead><tr><th>{esc(l['pri'])}</th><th>{esc(l['task'])}</th>"
+                           f'<td>{text(a.get("task"))}{self.tag(a.get("topic"))}</td><td data-l="{esc(l["owner"])}">{esc(a["owner"]) if a.get("owner") else blank}</td>'
+                           f'<td class="due" data-l="{esc(l["due"])}">{esc(a["due"]) if a.get("due") else blank}</td></tr>' for a in self.actions)
+            body += (f"<h3>{esc(l['actions'])}</h3><div class=\"tbl acts\"><table><thead><tr><th>{esc(l['pri'])}</th><th>{esc(l['task'])}</th>"
                      f"<th>{esc(l['owner'])}</th><th>{esc(l['due'])}</th></tr></thead><tbody>{rows}</tbody></table></div>"
                      f'<p class="src">{esc(l["pri_note"])}</p>')
         asks = self.blanks()
@@ -226,7 +267,7 @@ class Meeting:
         risks = self.d.get("risks") or []
         if risks:
             lv = {"high": l["lv_high"], "medium": l["lv_medium"], "low": l["lv_low"]}
-            cards = "".join(f'<div class="{"hi" if r.get("level") == "high" else ""}"><span class="lvl">{esc(lv.get(r.get("level"), ""))}'
+            cards = "".join(f'<div class="{ {"high": "hi", "low": "lo"}.get(r.get("level"), "")}"><span class="lvl">{esc(lv.get(r.get("level"), ""))}'
                             f'</span><strong>{text(r.get("title"))}</strong>{text(r.get("text"))}</div>' for r in risks)
             out.append(self.section("sr", f"{k:02d} · {l['risks']}", self.d.get("risks_title") or l["risks"], f'<div class="risks">{cards}</div>'))
             k += 1
@@ -242,13 +283,14 @@ class Meeting:
         items += [(t["id"], t.get("short") or t.get("title"), f"c{self.color[t['id']]}") for t in self.topics]
         items += [("sr", l["risks"], "")] if self.d.get("risks") else []
         items += [("sq", l["questions"], "")] if self.d.get("questions") else []
-        return "\n".join(f'    <li><a href="#{esc(i)}"><i class="{c}"></i>{esc(n)}</a></li>' for i, n, c in items)
+        return "\n".join(f'    <li><a href="#{esc(i)}"><i class="{c}"></i>{text(n)}</a></li>' for i, n, c in items)
 
-    def detailed(self) -> str:
+    def detailed(self, font: str | None = None) -> str:
         page = (HERE / "report_template.html").read_text(encoding="utf-8")
         body = "\n".join([self.summary(), self.decisions(), *(self.topic(i, t) for i, t in enumerate(self.topics)), self.tail()])
         fill = {"LANG": self.lang, "TITLE": esc(no_marks(self.d.get("title"))), "TOC_LABEL": esc(self.l["toc"]), "TOC": self.toc(),
-                "HEADER": self.header(), "STRIP": self.strip(), "BODY": body, "FOOTER": text(self.d.get("sources", ""))}
+                "HEADER": self.header(), "STRIP": self.strip(), "BODY": body, "FOOTER": "".join(f"<p>{text(s)}</p>" for s in self.sources()),
+                **font_css(font or self.d.get("font"))}
         return re.sub(r"\{\{([A-Z_]+)\}\}", lambda m: fill[m.group(1)], page)
 
     # --- the plain copy: same content, no design ---------------------------------------------------
@@ -259,6 +301,7 @@ class Meeting:
         ul = lambda xs: "<ul>" + "".join(f"<li>{plain_marks(x)}</li>" for x in xs) + "</ul>"
         out = [f"<h1 style=\"font-size:22px\">{plain_marks(d.get('title'))}</h1>"]
         meta = [(l["purpose"], d.get("purpose")), (l["date"], d.get("date")), (l["time"], d.get("time")),
+                (l["next_meeting"], d.get("next_meeting")),
                 (l["who"], ", ".join(d.get("attendees") or [])), (l["source"], d.get("source"))]
         out.append("<p>" + "<br>".join(f"<b>{esc(k)}:</b> {plain_marks(v)}" for k, v in meta if v) + "</p>")
         out.append(f"<h2 {h2}>1. {esc(l['summary'])}</h2><p><b>{plain_marks(d.get('takeaway'))}</b></p>")
@@ -309,8 +352,7 @@ class Meeting:
             k += 1
         if d.get("questions"):
             out.append(f"<h2 {h2}>{k}. {esc(l['questions'])}</h2>" + "<ol>" + "".join(f"<li>{plain_marks(q)}</li>" for q in d["questions"]) + "</ol>")
-        if d.get("sources"):
-            out.append(f"<p><i>{plain_marks(d['sources'])}</i></p>")
+        out += [f"<p><i>{plain_marks(s)}</i></p>" for s in self.sources()]
         return (f'<!doctype html><html lang="{self.lang}"><head><meta charset="utf-8"><title>{esc(no_marks(d.get("title")))}</title></head>'
                 f'<body style="font-family:Tahoma,\'Leelawadee UI\',sans-serif;font-size:15px;line-height:1.6;max-width:820px;margin:24px">'
                 + "\n".join(out) + "</body></html>")
@@ -356,7 +398,25 @@ class Meeting:
         """Writer slips report.py can see: actions left out of the mail, topics with no direction."""
         out = [f"the mail's Next steps lists {len(self.actions) - self.left_out()} of {len(self.actions)} actions; "
                "list them all (a row now says how many are left out)"] if self.left_out() else []
-        return out + [f"topic {t.get('short') or t.get('title')!r} has no direction (ทิศทาง)" for t in self.topics if not t.get("direction")]
+        out += [f"topic {t.get('short') or t.get('title')!r} has no direction (ทิศทาง)" for t in self.topics if not t.get("direction")]
+        out += [f"strip box {t.get(k)!r}: {k} is {tlen(t.get(k))} characters, keep it to {n} so it fits one line"
+                for t in self.strip_topics() for k, n in STRIP_MAX.items() if tlen(t.get(k)) > n]
+        return out + [f"{where} {q!r} asks again about the action {task!r}, whose blank owner or date is already in the "
+                      "still-to-ask list: remove it" for where, q, task in self.repeats()]
+
+    def repeats(self) -> list[tuple]:
+        """Asks in still_to_ask or questions that repeat an action with a blank owner or date (report.py already asks those)."""
+        tasks = [no_marks(a.get("task")) for a in self.actions if not (a.get("owner") and a.get("due"))]
+        out = []
+        core = lambda s: re.sub(r"\([^)]*\)", "", s)  # notes in brackets are not what is asked
+        for where in ("still_to_ask", "questions"):
+            for q in self.d.get(where) or []:
+                q = no_marks(q)
+                size, t = max(((SequenceMatcher(None, core(q), core(t), autojunk=False).find_longest_match().size, t)
+                               for t in tasks), default=(0, ""))
+                if size >= REPEAT_MIN:
+                    out.append((where, q, t))
+        return out
 
 
 def mail_problems(mail_html: str) -> list[str]:
@@ -427,14 +487,15 @@ def settings() -> dict:
         return {}
 
 
-def build(src: Path, out: Path | None = None, stem: str | None = None, pdf: bool = True, font: str | None = None) -> dict:
+def build(src: Path, out: Path | None = None, stem: str | None = None, pdf: bool = True, font: str | None = None,
+          report_font: str | None = None) -> dict:
     d = json.loads(src.read_text(encoding="utf-8"))
     out = out or src.parent
     stem = stem or re.sub(r"_meeting$", "", src.stem)
     m = Meeting(d)
     s = settings()
     files = {"detailed": out / f"{stem}_detailed.html", "plain": out / f"{stem}_plain.html", "mail": out / f"{stem}_executive.html"}
-    files["detailed"].write_text(m.detailed(), encoding="utf-8")
+    files["detailed"].write_text(m.detailed(report_font or s.get("report_font")), encoding="utf-8")
     files["plain"].write_text(m.plain(), encoding="utf-8")
     mail = m.mail(font or s.get("mail_font", MAIL_FONT), s.get("mail_size_pt", MAIL_PT))
     files["mail"].write_text(mail, encoding="utf-8")
@@ -471,8 +532,20 @@ def selftest():
     assert page.count('<a class="c') == 4 and 'href="#t4"' in page and "ตัวอย่างสมมติ" in page
     assert page.index('pri critical') < page.index('pri high') < page.index('pri medium')
     assert '<img src="a b/x.jpg"' in page and '<img src="a b/x.jpg"' in m.plain()
+    assert page.count('<footer><p>src</p></footer>') == 1 and "<p>a</p><p>b</p>" in Meeting({**d, "sources": ["a", "b"]}).detailed()
+    assert '<span class="nb">สต็อก</span>' in text("กันสต็อกไว้") and '<span class="no">07</span><h2>ความเสี่ยง' in page
     assert page.count('class="blank"') == 3 and '<div class="dir">' in page
     assert Meeting({**d, "topics": d["topics"][:2]}).strip() == "" and Meeting({**d, "topics": d["topics"] * 2}).strip() == ""
+    fc = font_css("My Font';x")
+    assert fc["FONT_H"].startswith("'My Fontx','IBM Plex Sans Thai',") and "'IBM Plex Sans Thai Looped'" in fc["FONT_B"]
+    assert fc["FONT_FACE"].count("@font-face") == len(FACES) and "file:" in fc["FONT_FACE"] and "@font-face" in page
+    assert "'Sarabun'," in m.detailed("Sarabun") and "3&nbsp;รอบ" in text("3 รอบ") and "1 2" in text("1 2")
+    assert tlen("สต็อก") == 4 and tlen("ที่ประชุม") == 6
+    long = Meeting({**d, "topics": [{**t, "story": "ก" * 30} for t in d["topics"]]})
+    assert sum("strip" in g for g in long.gaps()) == 4, long.gaps()
+    again = Meeting({**d, "actions": [{"priority": "high", "task": "ทำข้อเสนอต่อสัญญาให้ลูกค้า", "due": "8 ม.ค."}],
+                     "still_to_ask": ["ใครทำข้อเสนอต่อสัญญา"], "questions": ["จะเพิ่มช่างคนที่ 2 หรือไม่"]})
+    assert [w for w, _, _ in again.repeats()] == ["still_to_ask"] and "asks again" in again.gaps()[-1]
     mail = m.mail("Arial", 10)
     assert "{{" not in mail and "<title>Meeting Recap: ทดสอบ &lt;x&gt;</title>" in mail and "font-size:14pt" in mail
     assert "Dear Khun A," in mail and mail.count("To be confirmed") == 3 and "<th" in mail
@@ -500,9 +573,10 @@ def main():
     ap.add_argument("--stem")
     ap.add_argument("--no-pdf", action="store_true")
     ap.add_argument("--mail-font")
+    ap.add_argument("--font", help="an installed font to use for this report instead of IBM Plex Sans Thai")
     a = ap.parse_args()
     src = Path(a.json.strip().strip('"')).expanduser().resolve()
-    build(src, a.out, a.stem, not a.no_pdf, a.mail_font)
+    build(src, a.out, a.stem, not a.no_pdf, a.mail_font, a.font)
 
 
 if __name__ == "__main__":

@@ -65,25 +65,32 @@ type** from the transcript / slides, then fill the JSON. Drop what is empty, nev
 | `general` (team meeting) | one topic per subject actually discussed |
 
 ### The report's structure (fixed; agreed with the user, Dec 2026)
-1. **Header**: meeting name, date, time, attendees, and a **purpose** line.
+1. **Header**: meeting name, date, time, attendees, and a **purpose** line; `next_meeting` when one was set.
 2. **Story strip**: 3 to 5 colored arrow boxes under the header, one per topic, same words and colors as the topic sections,
    each a link to its section. report.py draws it only for 3 to 5 topics (a short or one-topic meeting has none).
-   Each box: `short` (2 to 4 words) and `story` (what happened, with its number; at most about 25 Thai characters, 2 lines).
+   Each box: `short` (1 to 3 words, at most about 12 Thai characters) and `story` (one line: what happened, with its number;
+   at most about 22 Thai characters, so it fits one line in the PDF too).
 3. **Executive summary**: one main `takeaway` sentence, then 3 to 5 `summary` points (bold label + one sentence). A point
    about one topic uses that topic's `short` as its `label`, word for word, so page one matches the strip. Items 1 to 3
    must fit on page one; Critical actions are listed under them by report.py.
 4. **Decisions and actions**: `decisions[]`, then `actions[]` with `priority` `critical` (something is lost within about a week)
    / `high` (blocks a contract, a price or many customers) / `medium`, separate `owner` and `due`. **Never invent an owner or a
    date**: leave it out; report.py shows "ต้องถามเพิ่ม" and collects every blank in the "still to ask" list. Extra asks: `still_to_ask[]`.
+   **Ask each thing once**: `still_to_ask` holds only asks that are not already a blank owner or date (report.py lists
+   those), and `questions` holds only what is in neither list. report.py warns when an ask repeats an action that has a
+   blank owner or date; remove that ask (the blank already asks it).
 5. **Topic sections**: a full colored header band (the topic's strip color). `title` is a one-sentence conclusion with its number,
    not a topic name and not a repeat of `short` (at most about 45 Thai characters, so it fits one line). **Every topic closes
    with `direction`** (ทิศทาง): one sentence with the direction the meeting set or agreed. If the meeting set none, say so
    plainly ("ที่ประชุมยังไม่ได้กำหนดทิศทาง รอ …" with what it waits for) and add the gap to `questions`; never make one up.
    report.py warns when a topic has no `direction`.
 6. **End**: `risks[]`, `questions[]` (open questions; anything unclear or garbled goes here as a question), `sources` (where
-   the figures come from).
+   the figures come from: a list of short lines).
+7. **Conclusion headings for the fixed parts too** (optional): `summary_title`, `risks_title`, `questions_title` say the
+   point ("2 of 3 customers may leave before New Year") instead of the generic name.
 
-Colors: one color = one meaning (each topic its own color); red only for urgent items or numbers that got worse (`!!text!!`).
+Colors: one color = one meaning (each topic its own color, set by report_template.html: navy, teal, sage, plum, slate);
+red only for urgent items or numbers that got worse (`!!text!!`). Don't choose colors or fonts in the JSON.
 A KPI gets `"alert": true` only when the meeting compared it with an earlier or target figure and it got worse; a count
 with nothing to compare against stays neutral.
 
@@ -94,7 +101,8 @@ page, a report). When everything comes from the meeting, the header and the foot
 {
   "lang": "th", "type": "visit", "sample": false,
   "title": "…", "purpose": "…", "date": "17 ธ.ค. 2569", "time": "13:30–14:20", "attendees": ["คุณ…"], "source": "บันทึกเสียง | สไลด์",
-  "takeaway": "one sentence",
+  "next_meeting": "only if set: พฤหัส 24 ธ.ค. 13:30",
+  "takeaway": "one sentence", "summary_title": "optional", "risks_title": "optional", "questions_title": "optional",
   "summary": [{"label": "…", "text": "…", "topic": "t1"}],
   "decisions": [{"text": "…", "topic": "t1"}],
   "actions": [{"priority": "critical|high|medium", "task": "…", "owner": "only if said", "due": "only if said", "topic": "t1"}],
@@ -108,7 +116,7 @@ page, a report). When everything comes from the meeting, the header and the foot
                          {"img": "<stem URL-encoded>_frames/email/HH-MM-SS.jpg", "cap": "ภาพ 01 · what · สไลด์หน้า N"}]}],
   "risks": [{"level": "high|medium|low", "title": "…", "text": "…"}],
   "questions": ["…"],
-  "sources": "footer: where the figures come from",
+  "sources": ["footer: where the figures come from, one short line each"],
   "mail": {"lang": "en", "to": "Khun …", "topic": "subject words", "thanks": "Thank you for your time …",
            "key_points": ["…"], "sections": [{"label": "…", "points": ["…"]}],
            "next_steps": [{"action": "…", "owner": "", "timeline": ""}], "closing": "…"}
@@ -155,6 +163,11 @@ Reader rules (approved by the user 2026-11-20; still in force):
     Please feel free to let me know if anything should be corrected. Our next meeting is on Thursday, 24 December at 13:30."
     (mention the next meeting only if it was set).
 - Font: `settings.local.json` next to report.py, `{"mail_font": "…", "mail_size_pt": 14}` (default Arial, never under 14 pt).
+
+Report font: the report and PDF use the bundled IBM Plex Sans Thai (headings) and IBM Plex Sans Thai Looped (body), in
+`fonts/` with their license (SIL Open Font License 1.1). To use another font installed on the PC for one report, run
+report.py with `--font "<font name>"`; for every report, put `"report_font": "<font name>"` in `settings.local.json`.
+Only when the user asks for a font: don't pick one yourself.
 
 Slides (recordings with video): 8 to 15 frames in all, under the topic they support, as `img` blocks. First crop meeting-app
 chrome (Teams sidebar / toolbar) so only the slide shows and no faces:
