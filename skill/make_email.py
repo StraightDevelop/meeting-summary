@@ -20,6 +20,7 @@ from urllib.parse import unquote
 
 IMG = re.compile(r'(<img\b[^>]*?\bsrc=")([^":]+)(")', re.I)  # relative paths only: skips http:, data:, cid:
 TITLE = re.compile(r"<title>(.*?)</title>", re.I | re.S)
+PREVIEW = re.compile(r"<!--preview-->.*?<!--/preview-->\n?", re.S)  # same marker as report.py: preview-only parts
 
 
 def local_image(html_path: Path, rel: str) -> Path:
@@ -53,7 +54,7 @@ def build(html_path: Path, attach: list[Path] = ()) -> bytes:
         cids.setdefault(m.group(2), make_msgid())
         return f"{m.group(1)}cid:{cids[m.group(2)][1:-1]}{m.group(3)}"
 
-    body = IMG.sub(to_cid, src)
+    body = IMG.sub(to_cid, PREVIEW.sub("", src))  # the "Fictional sample / Subject:" bar is for the preview only
     title = TITLE.search(src)
     msg = EmailMessage()
     msg["Subject"] = html.unescape(title.group(1).strip()) if title else html_path.stem
@@ -104,6 +105,11 @@ if __name__ == "__main__":
             inlined = (d / "s.html").read_text(encoding="utf-8")
             assert inlined.count("data:image/jpeg;base64,") == 2 and "https://x/y.png" in inlined
             assert standalone(d / "s.html") == 0  # idempotent: data: URIs are skipped
+            (d / "m.html").write_text("<title>t</title><!--preview--><p>PREVIEWBAR</p><!--/preview-->\n<p>BODY</p>", encoding="utf-8")
+            from email import message_from_bytes
+            from email.policy import default
+            sent = message_from_bytes(build(d / "m.html"), policy=default).get_body(("html",)).get_content()
+            assert "BODY" in sent and "PREVIEWBAR" not in sent  # the sample bar never goes out in the mail
         assert b"X-Unsent: 1" in raw
         assert b'filename="s.html"' in raw and b'filename="a.jpg"' in raw and b"multipart/mixed" in raw
         assert b"Content-Type: application/pdf" in raw and b'filename="r.pdf"' in raw

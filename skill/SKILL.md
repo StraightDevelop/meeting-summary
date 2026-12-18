@@ -68,18 +68,27 @@ type** from the transcript / slides, then fill the JSON. Drop what is empty, nev
 1. **Header**: meeting name, date, time, attendees, and a **purpose** line.
 2. **Story strip**: 3 to 5 colored arrow boxes under the header, one per topic, same words and colors as the topic sections,
    each a link to its section. report.py draws it only for 3 to 5 topics (a short or one-topic meeting has none).
-   Each box: `short` (2 to 4 words) and `story` (one line: what happened, with its number).
-3. **Executive summary**: one main `takeaway` sentence, then 3 to 5 `summary` points (bold label + one sentence). Items 1 to 3
+   Each box: `short` (2 to 4 words) and `story` (what happened, with its number; at most about 25 Thai characters, 2 lines).
+3. **Executive summary**: one main `takeaway` sentence, then 3 to 5 `summary` points (bold label + one sentence). A point
+   about one topic uses that topic's `short` as its `label`, word for word, so page one matches the strip. Items 1 to 3
    must fit on page one; Critical actions are listed under them by report.py.
 4. **Decisions and actions**: `decisions[]`, then `actions[]` with `priority` `critical` (something is lost within about a week)
    / `high` (blocks a contract, a price or many customers) / `medium`, separate `owner` and `due`. **Never invent an owner or a
    date**: leave it out; report.py shows "ต้องถามเพิ่ม" and collects every blank in the "still to ask" list. Extra asks: `still_to_ask[]`.
 5. **Topic sections**: a full colored header band (the topic's strip color). `title` is a one-sentence conclusion with its number,
-   not a topic name. Important topics close with `direction`: one sentence (ทิศทาง).
+   not a topic name and not a repeat of `short` (at most about 45 Thai characters, so it fits one line). **Every topic closes
+   with `direction`** (ทิศทาง): one sentence with the direction the meeting set or agreed. If the meeting set none, say so
+   plainly ("ที่ประชุมยังไม่ได้กำหนดทิศทาง รอ …" with what it waits for) and add the gap to `questions`; never make one up.
+   report.py warns when a topic has no `direction`.
 6. **End**: `risks[]`, `questions[]` (open questions; anything unclear or garbled goes here as a question), `sources` (where
    the figures come from).
 
 Colors: one color = one meaning (each topic its own color); red only for urgent items or numbers that got worse (`!!text!!`).
+A KPI gets `"alert": true` only when the meeting compared it with an earlier or target figure and it got worse; a count
+with nothing to compare against stays neutral.
+
+Sources: add a `{"src": …}` block only when a topic's figures come from somewhere other than the meeting itself (a slide
+page, a report). When everything comes from the meeting, the header and the footer already say so; don't repeat it.
 
 ```json
 {
@@ -102,7 +111,7 @@ Colors: one color = one meaning (each topic its own color); red only for urgent 
   "sources": "footer: where the figures come from",
   "mail": {"lang": "en", "to": "Khun …", "topic": "subject words", "thanks": "Thank you for your time …",
            "key_points": ["…"], "sections": [{"label": "…", "points": ["…"]}],
-           "next_steps": [{"action": "…", "owner": "", "timeline": ""}]}
+           "next_steps": [{"action": "…", "owner": "", "timeline": ""}], "closing": "…"}
 }
 ```
 Text is plain text (HTML is escaped); two marks are allowed: `**bold**` and `!!red!!`.
@@ -116,14 +125,35 @@ Reader rules (approved by the user 2026-11-20; still in force):
 - **One section, one point**; big to small; compare like with like; two sources that disagree: show both, say which is used,
   and add the gap to `questions`. Long detail goes to a last topic as an appendix.
 - Names, numbers, dates, company and product terms exactly as on the slide or as spoken. Small talk is left out.
+- **Only what the meeting said.** Never add your own advice, plan or working assumption as if the meeting agreed to it (for
+  example "use the higher cost as a safe base" when the meeting only said "don't quote a price until the real cost is
+  known"). `direction`, `decisions`, `summary` and the mail restate what was said or agreed. A gap you notice goes to
+  `questions`, never into the body as a recommendation.
+- **Deadlines word for word.** Keep "ก่อน" / "ภายใน" / "before" / "by" in `due` and `timeline` exactly as said
+  (`"due": "ก่อน 8 ม.ค."`, not `"8 ม.ค."`). A deadline is never turned into a different date or a different kind of date.
 
 ### The recap mail (`mail`; the user's rules, follow exactly)
 - Subject: `Meeting Recap: <topic>` (report.py adds "Meeting Recap: "). Greeting `Dear <name>,` then thank them for their time.
 - Never "Hi", "I hope you are doing well" or "aligned" (report.py warns). English mail uses American spelling (apologize, organize).
 - Short `key_points`, then numbered `sections` with bold labels; readable in 5 minutes. Closing **Next steps** table
   (# | Action | Owner | Timeline); a missing owner or date shows as "To be confirmed".
+- **Next steps = every action in the report**, same count and order, same owner and deadline wording (in English). Never
+  drop one to keep the mail short. report.py warns when the counts differ and adds a row saying how many are left out.
 - Write "(to be verified)" after any fact nobody has checked. Soft and respectful: written by a junior to a senior.
 - No sign-off (the Outlook signature closes it). No story strip or drawn shapes (Outlook breaks them).
+- **Tone (the user's model, follow it):**
+  - `thanks`: warm and specific, e.g. "Thank you very much for your time on Thursday. This is a short recap of our meeting
+    on 17 December about the three customer visits."
+  - `key_points`: 3 to 5, each opening with a bold label: `**Most urgent:**`, then the next most important points
+    (`**Contract renewal:**`, `**New customer:**`, …). When actions lack an owner or a date, end with
+    `**Your guidance, please:** N of the M actions below still need an owner or a date.`
+  - People are always "Khun <name>" in the mail, as in the greeting (never a bare first name).
+  - `sections`: each point opens with a bold label that says what kind of point it is: `**Feedback:**`, `**Agreed:**`,
+    `**Opportunity:**`, `**Still open:**`, `**Need:**`, or a figure's name (`**Cost per kg:**`). One sentence each, full
+    sentences, polite ("They like the taste, but…", "We will…").
+  - `closing`: one or two polite sentences after the table, e.g. "The full report is available as a PDF and as a web page.
+    Please feel free to let me know if anything should be corrected. Our next meeting is on Thursday, 24 December at 13:30."
+    (mention the next meeting only if it was set).
 - Font: `settings.local.json` next to report.py, `{"mail_font": "…", "mail_size_pt": 14}` (default Arial, never under 14 pt).
 
 Slides (recordings with video): 8 to 15 frames in all, under the topic they support, as `img` blocks. First crop meeting-app

@@ -53,11 +53,16 @@ L = {
 }
 ML = {  # mail labels; the mail's own words (greeting name, thanks, points) come from the JSON
     "en": dict(dear="Dear", key="Key points", next="Next steps", num="#", action="Action", owner="Owner", timeline="Timeline",
-               blank="To be confirmed", attach="The full report is attached as a PDF and as a web page (HTML)."),
+               blank="To be confirmed", attach="The full report is attached as a PDF and as a web page (HTML).",
+               more="{n} more action(s) are listed in the attached report."),
     "th": dict(dear="เรียน", key="ประเด็นสำคัญ", next="ขั้นตอนต่อไป", num="#", action="สิ่งที่ต้องทำ", owner="ผู้รับผิดชอบ",
-               timeline="กำหนดเวลา", blank="ต้องยืนยัน", attach="รายงานฉบับเต็มอยู่ในไฟล์แนบ ทั้งแบบ PDF และหน้าเว็บ (HTML)"),
+               timeline="กำหนดเวลา", blank="ต้องยืนยัน", attach="รายงานฉบับเต็มอยู่ในไฟล์แนบ ทั้งแบบ PDF และหน้าเว็บ (HTML)",
+               more="อีก {n} รายการอยู่ในรายงานที่แนบ"),
 }
+PREVIEW = re.compile(r"<!--preview-->.*?<!--/preview-->\n?", re.S)  # shown in the preview HTML only, never in the .eml
 MAIL_WORDS_NEVER = re.compile(r"^\s*hi\b|hope you are doing well|hope this (e-?mail|message) finds you|\baligned\b", re.I | re.M)
+UK_SPELLING = re.compile(r"\b(?:apologis|organis|prioritis|finalis|recognis|realis|summaris|utilis|authoris)\w*"
+                         r"|\b(?:colour|favour|behaviour|centre|cheque|programme|labour)s?\b|\bcancell(?:ed|ing)\b", re.I)
 
 
 def esc(s) -> str:
@@ -322,6 +327,8 @@ class Meeting:
         rows = "".join(f'<tr><td style="{cell}">{i + 1}</td><td style="{cell}">{plain_marks(s.get("action"))}</td>'
                        f'<td style="{cell};white-space:nowrap">{esc(s.get("owner") or ml["blank"])}</td>'
                        f'<td style="{cell};white-space:nowrap">{esc(s.get("timeline") or ml["blank"])}</td></tr>' for i, s in enumerate(steps))
+        if self.left_out():  # never drop actions silently: say how many are only in the report
+            rows += f'<tr><td style="{cell}"></td><td colspan="3" style="{cell}"><i>{esc(ml["more"].format(n=self.left_out()))}</i></td></tr>'
         head = "".join(f'<th align="left" style="{cell};background:#EEF0F3">{esc(x)}</th>'
                        for x in (ml["num"], ml["action"], ml["owner"], ml["timeline"]))
         sections = "".join(
@@ -336,15 +343,27 @@ class Meeting:
                 "CLOSING": plain_marks(m.get("closing") or ml["attach"])}
         page = (HERE / "email_template.html").read_text(encoding="utf-8")
         if self.d.get("sample"):  # a preview for the reader: marked as a sample, with the subject in view
-            page = page.replace("<p ", f'<p style="margin:0 0 16px;padding:8px 12px;background:#FFF4D6;color:#7A5300;font-size:{pt}pt">'
-                                f'<b>{esc(L[lang]["sample"])}</b><br>Subject: {{{{SUBJECT}}}}</p>\n<p ', 1)
+            page = page.replace("<p ", f'<!--preview--><p style="margin:0 0 16px;padding:8px 12px;background:#FFF4D6;color:#7A5300;'
+                                f'font-size:{pt}pt"><b>{esc(L[lang]["sample"])}</b><br>Subject: {{{{SUBJECT}}}}</p><!--/preview-->\n<p ', 1)
         return re.sub(r"\{\{([A-Z_]+)\}\}", lambda x: fill[x.group(1)], page)
+
+    def left_out(self) -> int:
+        """How many report actions the mail's Next steps table does not list (0 when the writer gave none: all are used)."""
+        given = (self.d.get("mail") or {}).get("next_steps")
+        return max(len(self.actions) - len(given), 0) if given else 0
+
+    def gaps(self) -> list[str]:
+        """Writer slips report.py can see: actions left out of the mail, topics with no direction."""
+        out = [f"the mail's Next steps lists {len(self.actions) - self.left_out()} of {len(self.actions)} actions; "
+               "list them all (a row now says how many are left out)"] if self.left_out() else []
+        return out + [f"topic {t.get('short') or t.get('title')!r} has no direction (ทิศทาง)" for t in self.topics if not t.get("direction")]
 
 
 def mail_problems(mail_html: str) -> list[str]:
     """The user's mail rules that a writer can break: never "Hi", "I hope you are doing well" or "aligned"."""
-    body = re.sub(r"<[^>]+>", " ", html.unescape(mail_html))
-    return [f"mail says {m.group(0).strip()!r}" for m in MAIL_WORDS_NEVER.finditer(body)]
+    body = re.sub(r"<[^>]+>", " ", html.unescape(PREVIEW.sub("", mail_html)))
+    return ([f"mail says {m.group(0).strip()!r}" for m in MAIL_WORDS_NEVER.finditer(body)]
+            + [f"mail says {m.group(0)!r}: use American spelling" for m in UK_SPELLING.finditer(body)])
 
 
 def browser() -> str | None:
@@ -421,6 +440,8 @@ def build(src: Path, out: Path | None = None, stem: str | None = None, pdf: bool
     files["mail"].write_text(mail, encoding="utf-8")
     for p in mail_problems(mail):
         print(f"WARNING: {p} (the user's mail rule: never use it)")
+    for p in m.gaps():
+        print(f"WARNING: {p}")
     if pdf and to_pdf(files["detailed"], out / f"{stem}_report.pdf"):
         files["pdf"] = out / f"{stem}_report.pdf"
     n = len(m.strip_topics())
@@ -456,6 +477,12 @@ def selftest():
     assert "{{" not in mail and "<title>Meeting Recap: ทดสอบ &lt;x&gt;</title>" in mail and "font-size:14pt" in mail
     assert "Dear Khun A," in mail and mail.count("To be confirmed") == 3 and "<th" in mail
     assert not mail_problems(mail) and mail_problems("<p>Hi team,</p><p>We are aligned.</p>") == ["mail says 'Hi'", "mail says 'aligned'"]
+    assert mail_problems("<p>We apologise.</p>") == ["mail says 'apologise': use American spelling"]
+    assert "<!--preview-->" in mail and "Fictional sample" in mail and "Fictional sample" not in PREVIEW.sub("", mail)
+    assert m.left_out() == 0 and "more action" not in mail and m.gaps() == []  # no next_steps given: every action is used
+    short = Meeting({**d, "mail": {**d["mail"], "next_steps": [{"action": "one"}]}, "topics": [{**d["topics"][0], "direction": ""}]})
+    assert short.left_out() == 2 and "2 more action(s) are listed in the attached report." in short.mail()
+    assert len(short.gaps()) == 2 and "1 of 3 actions" in short.gaps()[0] and "no direction" in short.gaps()[1]
     plain = m.plain()
     assert "<style" not in plain and "<b>หลัก</b>" in plain and plain.count("ต้องถามเพิ่ม") == 3
     with tempfile.TemporaryDirectory() as t:
