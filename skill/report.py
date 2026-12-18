@@ -38,7 +38,9 @@ MAX_TOPIC_COLORS = 5
 DEFAULT_FONTS = "'Leelawadee UI','Noto Sans Thai',sans-serif"
 THAI_MARKS = re.compile("[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E]")  # vowels and tone marks above or below: no width of their own
 REPEAT_MIN = 12  # characters an ask shares with a blank action's task before it counts as asking the same thing twice
-STRIP_MAX = {"short": 12, "story": 22}  # visible Thai characters that fit one line of an A4 strip box
+STRIP_MAX = {"short": 12, "story": 22}
+KEEP_ROWS = 8  # tables up to this many rows stay on one PDF page
+PHRASE_MAX = 20  # a space-separated phrase up to this many Thai characters never breaks inside (takeaway)  # visible Thai characters that fit one line of an A4 strip box
 PRIORITY = ("critical", "high", "medium")
 TYPES = {"th": {"visit": "เยี่ยมลูกค้า / ลงพื้นที่", "finance": "งบประมาณ / การเงิน", "project": "ติดตามโครงการ",
                 "strategy": "กลยุทธ์", "general": "ประชุมทีม"},
@@ -255,6 +257,21 @@ def heading(s) -> str:
     return " ".join(f'<span class="nb">{text(w)}</span>' for w in no_marks(s).split())
 
 
+def phrases(h: str, most: int = PHRASE_MAX) -> str:
+    """Keep each short space-separated phrase of rendered text whole ("จึงต้อ/งกันสต็อก" on a phone)."""
+    return re.sub(r"(?<![^\s>])([^\s<>]+)(?![^\s<])",
+                  lambda m: f'<span class="nb">{m.group(1)}</span>' if tlen(html.unescape(m.group(1))) <= most else m.group(1), h)
+
+
+def keep_names(h: str, names: list[str]) -> str:
+    """Never break inside a name from the meeting (a customer, a person, a topic) in the text of a page part."""
+    if not names:
+        return h
+    pat = re.compile("|".join(re.escape(esc(n)) for n in sorted(set(names), key=len, reverse=True)))
+    return "".join(part if part.startswith("<") else pat.sub(lambda m: f'<span class="nb">{m.group(0)}</span>', part)
+                   for part in re.split(r"(<[^>]+>)", h))
+
+
 def plain_marks(s) -> str:
     """The same marks for the plain copy and the mail: inline styles, no classes."""
     t = esc(s)
@@ -337,7 +354,7 @@ class Meeting:
         for p in d.get("summary") or []:
             n = self.color.get(p.get("topic"))
             parts.append(f'<li class="{"t%d" % n if n else ""}"><b>{text(p.get("label"))}</b>{text(p.get("text"))}</li>')
-        body = f'<p class="takeaway">{text(d.get("takeaway"))}</p>' + (f'<ol class="parts">{"".join(parts)}</ol>' if parts else "")
+        body = f'<p class="takeaway">{phrases(text(d.get("takeaway")))}</p>' + (f'<ol class="parts">{"".join(parts)}</ol>' if parts else "")
         crit = [a for a in self.actions if a.get("priority") == "critical"]
         if crit:
             items = "".join(f"<li>{text(a.get('task'))} · {esc(a.get('owner') or l['blank'])} · {esc(a.get('due') or l['blank'])}</li>"
@@ -388,7 +405,8 @@ class Meeting:
             rows = "".join(f'<tr{" class=hl" if r in (t.get("hl") or []) else ""}>'
                            + "".join(f'<td{" class=r" if i in right else ""}{lab(i)}>{text(c)}</td>' for i, c in enumerate(row)) + "</tr>"
                            for r, row in enumerate(t.get("rows") or []))
-            return f'<div class="tbl"><table><thead><tr>{head}</tr></thead><tbody>{rows}</tbody></table></div>'
+            keep = " keep" if len(t.get("rows") or []) <= KEEP_ROWS else ""  # a short table is read as one: never split it
+            return f'<div class="tbl{keep}"><table><thead><tr>{head}</tr></thead><tbody>{rows}</tbody></table></div>'
         if "note" in b:
             return f'<div class="note{" red" if b.get("red") else ""}">{text(b["note"])}</div>'
         if "src" in b:
@@ -423,6 +441,13 @@ class Meeting:
                                     f'<ol class="q">{"".join(f"<li>{text(q)}</li>" for q in qs)}</ol>'))
         return "\n".join(out)
 
+    def names(self) -> list[str]:
+        """Single-word names from the JSON (topic short names, owners, attendees before any "(role)"), Thai or not."""
+        d = self.d
+        found = [t.get("short") or "" for t in self.topics] + [a.get("owner") or "" for a in self.actions]
+        found += [re.sub(r"\s*\(.*", "", str(x)) for x in d.get("attendees") or []]
+        return [n.strip() for n in found if n.strip() and " " not in n.strip() and 2 <= tlen(n.strip()) <= PHRASE_MAX]
+
     def toc(self) -> str:
         l = self.l
         items = [("s1", l["summary"], ""), ("s2", l["decisions"], "")]
@@ -434,6 +459,7 @@ class Meeting:
     def detailed(self, font: str | None = None, size_adjust: float = 1.0) -> str:
         page = (HERE / "report_template.html").read_text(encoding="utf-8")
         body = "\n".join([self.summary(), self.decisions(), *(self.topic(i, t) for i, t in enumerate(self.topics)), self.tail()])
+        body = keep_names(body, self.names())
         fill = {"LANG": self.lang, "TITLE": esc(no_marks(self.d.get("title"))), "TOC_LABEL": esc(self.l["toc"]), "TOC": self.toc(),
                 "HEADER": self.header(), "STRIP": self.strip(), "BODY": body, "FOOTER": "".join(f"<p>{text(s)}</p>" for s in self.sources()),
                 **font_css(font, size_adjust)}
@@ -554,7 +580,8 @@ class Meeting:
         """Asks in still_to_ask or questions that repeat an action with a blank owner or date (report.py already asks those)."""
         tasks = [no_marks(a.get("task")) for a in self.actions if not (a.get("owner") and a.get("due"))]
         out = []
-        core = lambda s: re.sub(r"\([^)]*\)", "", s)  # notes in brackets are not what is asked
+        names = re.compile("|".join(re.escape(n) for n in sorted(self.names(), key=len, reverse=True)) or "(?!)")
+        core = lambda s: names.sub("", re.sub(r"\([^)]*\)", "", s))  # bracket notes and shared names are not the ask
         for where in ("still_to_ask", "questions"):
             for q in self.d.get(where) or []:
                 q = no_marks(q)
@@ -584,7 +611,7 @@ def browser() -> str | None:
     return next((str(c) for c in cands if c and Path(c).is_file()), None)
 
 
-def to_pdf(src: Path, pdf: Path, limit: int = 600) -> bool:
+def to_pdf(src: Path, pdf: Path, limit: int = 600) -> bool | None:
     """Print the report to an A4 PDF with a headless browser on its own profile (never the user's).
 
     The browser can stay open for minutes after the file is written, so we watch the file and close the
@@ -592,13 +619,14 @@ def to_pdf(src: Path, pdf: Path, limit: int = 600) -> bool:
     exe = browser()
     if not exe:
         print("PDF skipped: no Edge or Chrome found (set MEETING_PDF_BROWSER)")
-        return False
+        return None
     try:
         pdf.unlink(missing_ok=True)  # a new file is how we know this run finished
     except OSError:
         print(f"PDF failed: {pdf} is open in another program; close it and run again")
         return False
-    prof = Path(tempfile.gettempdir()) / "meeting-summary-pdf-profile"  # reused, empty, never the user's profile
+    # A new empty profile per run, never the user's: two runs on one profile make the second browser quit at once.
+    prof = Path(tempfile.mkdtemp(prefix="meeting-summary-pdf-"))
     cmd = [exe, "--headless=new", "--disable-gpu", "--no-first-run", f"--user-data-dir={prof}", "--no-pdf-header-footer",
            "--virtual-time-budget=8000", f"--print-to-pdf={pdf}", src.resolve().as_uri()]
     # No pipes: the browser's helper processes inherit them and would keep a reader waiting.
@@ -621,6 +649,7 @@ def to_pdf(src: Path, pdf: Path, limit: int = 600) -> bool:
             proc.wait(timeout=15)
         except subprocess.TimeoutExpired:
             pass  # still closing; the PDF is already complete
+    shutil.rmtree(prof, ignore_errors=True)  # whatever a closing helper process still holds is left for the OS temp cleanup
     ok = pdf.is_file() and pdf.stat().st_size > 1000
     print(f"PDF: {pdf}" if ok else f"PDF failed: {pdf} not written")
     return ok
@@ -656,7 +685,10 @@ def build(src: Path, out: Path | None = None, stem: str | None = None, pdf: bool
         print(f"WARNING: {p} (the user's mail rule: never use it)")
     for p in m.gaps():
         print(f"WARNING: {p}")
-    if pdf and to_pdf(files["detailed"], out / f"{stem}_report.pdf"):
+    made = to_pdf(files["detailed"], out / f"{stem}_report.pdf") if pdf else None
+    if made is False:
+        raise SystemExit(f"PDF failed: {out / (stem + '_report.pdf')} was not written. The HTML files are ready; run again.")
+    if made:
         files["pdf"] = out / f"{stem}_report.pdf"
         other = check_pdf_fonts(files["pdf"], fc["_faces"]) if fc["_faces"] else []
         if other:
@@ -710,9 +742,11 @@ def selftest():
     assert [a["priority"] for a in m.actions] == ["critical", "high", "medium"]
     assert m.blanks() == ["c: ใครรับผิดชอบ / เสร็จเมื่อไหร่?", "h: เสร็จเมื่อไหร่?"], m.blanks()
     page = m.detailed()
-    assert "{{" not in page and "&lt;x&gt;" in page and "<b>หลัก</b>" in page and 'class="down">แย่ลง' in page
+    assert "{{" not in page and "&lt;x&gt;" in page and '<b><span class="nb">หลัก</span></b>' in page and 'class="down"><span class="nb">แย่ลง' in page
     assert page.count('<a class="c') == 4 and 'href="#t4"' in page and "ตัวอย่างสมมติ" in page
     assert page.index('pri critical') < page.index('pri high') < page.index('pri medium')
+    assert '<div class="tbl keep">' in page and phrases("ก <b>ขค</b> " + "ง" * 21) == '<span class="nb">ก</span> <b><span class="nb">ขค</span></b> ' + "ง" * 21
+    assert keep_names('<p title="ลานนับดาว">ที่ลานนับดาว</p>', ["ลานนับดาว"]) == '<p title="ลานนับดาว">ที่<span class="nb">ลานนับดาว</span></p>'
     assert '<td class=r data-l="b">2</td>' in page and '<img src="a b/x.jpg"' in page and '<img src="a b/x.jpg"' in m.plain()
     assert page.count('<footer><p>src</p></footer>') == 1 and "<p>a</p><p>b</p>" in Meeting({**d, "sources": ["a", "b"]}).detailed()
     assert '<span class="nb">สต็อก</span>' in text("กันสต็อกไว้") and '<span class="no">07</span><h2><span class="nb">ความเสี่ยง' in page
@@ -744,6 +778,10 @@ def selftest():
     again = Meeting({**d, "actions": [{"priority": "high", "task": "ทำข้อเสนอต่อสัญญาให้ลูกค้า", "due": "8 ม.ค."}],
                      "still_to_ask": ["ใครทำข้อเสนอต่อสัญญา"], "questions": ["จะเพิ่มช่างคนที่ 2 หรือไม่"]})
     assert [w for w, _, _ in again.repeats()] == ["still_to_ask"] and "asks again" in again.gaps()[-1]
+    named = Meeting({**d, "topics": [{**d["topics"][0], "short": "ร้านดอกไม้ทะเลสาบ"}] + d["topics"][1:],
+                     "actions": [{"priority": "medium", "task": "ถอดเครื่องที่ร้านดอกไม้ทะเลสาบมาดู"}],
+                     "questions": ["รายงานรายเดือนของร้านดอกไม้ทะเลสาบส่งเมื่อไหร่"]})
+    assert named.repeats() == [], named.repeats()
     mail = m.mail("Arial", 10)
     assert "{{" not in mail and "<title>Meeting Recap: ทดสอบ &lt;x&gt;</title>" in mail and "font-size:14pt" in mail
     assert "Dear Khun A," in mail and mail.count("To be confirmed") == 3 and "<th" in mail
