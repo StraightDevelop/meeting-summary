@@ -89,8 +89,10 @@ type** from the transcript / slides, then fill the JSON. Drop what is empty, nev
 7. **Conclusion headings for the fixed parts too** (optional): `summary_title`, `risks_title`, `questions_title` say the
    point ("2 of 3 customers may leave before New Year") instead of the generic name.
 
-Colors: one color = one meaning (each topic its own color, set by report_template.html: navy, teal, sage, plum, slate);
-red only for urgent items or numbers that got worse (`!!text!!`). Don't choose colors or fonts in the JSON.
+Colors: one color = one meaning (each topic its own color, set by report_template.html: teal, plum, sage, clay, indigo
+on a navy frame); red only for urgent items, a `critical` risk or numbers that got worse (`!!text!!`); a `high` risk is
+amber like a High action. Don't choose colors or fonts in the JSON. Write signs in words ("at least", "ไม่ต่ำกว่า",
+"up to") instead of symbols such as ≥ ≤ →: the report font may not have them, and report.py warns when it doesn't.
 A KPI gets `"alert": true` only when the meeting compared it with an earlier or target figure and it got worse; a count
 with nothing to compare against stays neutral.
 
@@ -114,7 +116,7 @@ page, a report). When everything comes from the meeting, the header and the foot
                          {"table": {"cols": ["…"], "rows": [["…"]], "right": [1], "hl": [0]}},
                          {"note": "…", "red": false}, {"p": "paragraph"}, {"src": "สไลด์หน้า 4 | บันทึกเสียง"},
                          {"img": "<stem URL-encoded>_frames/email/HH-MM-SS.jpg", "cap": "ภาพ 01 · what · สไลด์หน้า N"}]}],
-  "risks": [{"level": "high|medium|low", "title": "…", "text": "…"}],
+  "risks": [{"level": "critical|high|medium|low", "title": "…", "text": "…"}],
   "questions": ["…"],
   "sources": ["footer: where the figures come from, one short line each"],
   "mail": {"lang": "en", "to": "Khun …", "topic": "subject words", "thanks": "Thank you for your time …",
@@ -164,10 +166,12 @@ Reader rules (approved by the user 2026-11-20; still in force):
     (mention the next meeting only if it was set).
 - Font: `settings.local.json` next to report.py, `{"mail_font": "…", "mail_size_pt": 14}` (default Arial, never under 14 pt).
 
-Report font: the report and PDF use the bundled IBM Plex Sans Thai (headings) and IBM Plex Sans Thai Looped (body), in
-`fonts/` with their license (SIL Open Font License 1.1). To use another font installed on the PC for one report, run
-report.py with `--font "<font name>"`; for every report, put `"report_font": "<font name>"` in `settings.local.json`.
-Only when the user asks for a font: don't pick one yourself.
+Report font: by default the report uses 'Leelawadee UI', then 'Noto Sans Thai'. The user's own font goes in
+`settings.local.json` (never in git): `"report_font": "<installed font name>"`, optional `"report_font_size_adjust": 1.3`
+when the font draws small; `--font "<name>"` overrides it for one report. It must be installed on this computer (Windows:
+for one user or for all; Mac: ~/Library/Fonts). If it isn't, report.py stops with a message and makes nothing: tell the user,
+don't remove the setting or pick another font. After the PDF, report.py checks that the PDF holds only that font and
+stops if another font got in. Don't pick a font yourself.
 
 Slides (recordings with video): 8 to 15 frames in all, under the topic they support, as `img` blocks. First crop meeting-app
 chrome (Teams sidebar / toolbar) so only the slide shows and no faces:

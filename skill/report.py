@@ -2,8 +2,9 @@
 
 Usage: report.py <meeting.json> [--out DIR] [--stem NAME] [--no-pdf] [--mail-font NAME] [--font NAME]
        report.py --selftest
---font (or "report_font" in settings.local.json, or "font" in the JSON) puts an installed font first for this report;
-without it the report uses the bundled IBM Plex Sans Thai (headings) and IBM Plex Sans Thai Looped (body) from fonts/.
+The report font: "report_font" in settings.local.json (never in git), or --font, names a font installed on this computer;
+it is used for headings, body text, tables and the strip, and the PDF is checked to contain only that font. A font that
+is not installed stops the run with a message (no quiet fallback). Without a setting: 'Leelawadee UI','Noto Sans Thai'.
 Writes, next to the JSON (or in --out), with <stem> = the JSON's name without "_meeting":
   <stem>_detailed.html   full report, opened in a browser (report_template.html)
   <stem>_report.pdf      the same report as an A4 PDF (headless Edge or Chrome, no paid service)
@@ -20,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import struct
 from difflib import SequenceMatcher
 import subprocess
 import sys
@@ -31,16 +33,12 @@ HERE = Path(__file__).resolve().parent
 SETTINGS = HERE / "settings.local.json"  # optional, never in git: {"mail_font": "...", "mail_size_pt": 14}
 MAIL_FONT, MAIL_PT = "Arial", 14  # a font every PC and Mac has; the mail is never smaller than 14 pt
 MAX_TOPIC_COLORS = 5
-# The report's fonts: IBM Plex Sans Thai for headings, IBM Plex Sans Thai Looped for body text (SIL OFL 1.1, the original
-# files from github.com/IBM/plex, unmodified; license in fonts/LICENSE.txt). A font installed on the PC can go first.
-FONTS = HERE / "fonts"
-FACES = (("IBM Plex Sans Thai", 600, "IBMPlexSansThai-SemiBold"), ("IBM Plex Sans Thai", 700, "IBMPlexSansThai-Bold"),
-         ("IBM Plex Sans Thai Looped", 400, "IBMPlexSansThaiLooped-Regular"),
-         ("IBM Plex Sans Thai Looped", 600, "IBMPlexSansThaiLooped-SemiBold"))
-FALLBACK = "'Leelawadee UI','Thonburi','Tahoma',sans-serif"
+# The report font: the template's default is 'Leelawadee UI','Noto Sans Thai',sans-serif. Your own font goes in the
+# git-ignored settings ("report_font", optional "report_font_size_adjust") or --font; it must be installed on this computer.
+DEFAULT_FONTS = "'Leelawadee UI','Noto Sans Thai',sans-serif"
 THAI_MARKS = re.compile("[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E]")  # vowels and tone marks above or below: no width of their own
 REPEAT_MIN = 12  # characters an ask shares with a blank action's task before it counts as asking the same thing twice
-STRIP_MAX = {"short": 14, "story": 24}  # visible Thai characters that fit one line of an A4 strip box
+STRIP_MAX = {"short": 12, "story": 22}  # visible Thai characters that fit one line of an A4 strip box
 PRIORITY = ("critical", "high", "medium")
 TYPES = {"th": {"visit": "เยี่ยมลูกค้า / ลงพื้นที่", "finance": "งบประมาณ / การเงิน", "project": "ติดตามโครงการ",
                 "strategy": "กลยุทธ์", "general": "ประชุมทีม"},
@@ -95,20 +93,166 @@ def text(s) -> str:
     return KEEP_WHOLE.sub(r'<span class="nb">\1</span>', t)
 
 
-def font_css(font: str | None = None) -> dict:
-    """@font-face rules for the bundled fonts, and the heading / body font stacks (an installed `font` goes first)."""
-    faces = "\n".join(f'@font-face{{font-family:"{fam}";font-weight:{w};font-style:normal;font-display:swap;'
-                      f'src:local("{name}"),url("{(FONTS / (name + ".woff2")).as_uri()}") format("woff2")}}'
-                      for fam, w, name in FACES if (FONTS / (name + ".woff2")).exists())
+class FontMissing(SystemExit):
+    """The report font in the settings is not installed, or the PDF did not use it: stop, never fall back quietly."""
+
+
+def font_dirs() -> list[Path]:
+    """Where fonts are installed: for this user first, then for the whole computer (Windows, Mac, Linux)."""
+    home = Path.home()
+    if os.name == "nt":
+        return [Path(os.environ.get("LOCALAPPDATA") or home / "AppData/Local") / "Microsoft/Windows/Fonts",
+                Path(os.environ.get("WINDIR") or "C:/Windows") / "Fonts"]
+    if sys.platform == "darwin":
+        return [home / "Library/Fonts", Path("/Library/Fonts"), Path("/System/Library/Fonts"), Path("/System/Library/Fonts/Supplemental")]
+    return [home / ".local/share/fonts", home / ".fonts", Path("/usr/local/share/fonts"), Path("/usr/share/fonts")]
+
+
+def sfnt_tables(f, base: int = 0) -> dict:
+    f.seek(base + 4)
+    n = struct.unpack(">H", f.read(2))[0]
+    f.seek(base + 12)
+    recs = f.read(16 * n)
+    return {recs[i:i + 4]: struct.unpack(">II", recs[i + 8:i + 16]) for i in range(0, len(recs), 16)}
+
+
+def font_faces(path: Path) -> list[dict]:
+    """Family, style, full and PostScript names, weight and outline type of each face in a .ttf/.otf/.ttc file."""
+    out = []
+    try:
+        with open(path, "rb") as f:
+            head = f.read(12)
+            bases = [0]
+            if head[:4] == b"ttcf":
+                bases = list(struct.unpack(f">{struct.unpack('>I', head[8:12])[0]}I", f.read(4 * struct.unpack(">I", head[8:12])[0])))
+            for base in bases:
+                f.seek(base)
+                kind = f.read(4)
+                tables = sfnt_tables(f, base)
+                if b"name" not in tables:
+                    continue
+                off, ln = tables[b"name"]
+                f.seek(off)
+                nb = f.read(ln)
+                count, so = struct.unpack(">HH", nb[2:6])
+                names = {}
+                for r in range(count):
+                    pid, _, lang, nid, l, o = struct.unpack(">HHHHHH", nb[6 + 12 * r:18 + 12 * r])
+                    if pid == 3 and nid in (1, 2, 4, 6, 16, 17) and (nid not in names or lang == 0x409):
+                        names[nid] = nb[so + o:so + o + l].decode("utf-16-be", "replace")
+                weight, italic = 400, "italic" in names.get(2, "").lower()
+                if b"OS/2" in tables:
+                    f.seek(tables[b"OS/2"][0] + 4)
+                    weight = struct.unpack(">H", f.read(2))[0]
+                    f.seek(tables[b"OS/2"][0] + 62)
+                    italic = italic or bool(struct.unpack(">H", f.read(2))[0] & 1)
+                out.append({"path": path, "base": base, "family": names.get(16) or names.get(1, ""), "family1": names.get(1, ""),
+                            "full": names.get(4, ""), "ps": names.get(6, ""), "weight": weight, "italic": italic,
+                            "truetype": kind != b"OTTO", "cmap": tables.get(b"cmap")})
+    except (OSError, struct.error, ValueError):
+        pass
+    return out
+
+
+def find_font(family: str, dirs: list[Path] | None = None) -> dict:
+    """{weight: face} of an installed font family, upright faces only. TrueType wins over CFF (.otf) for the same weight:
+    Edge embeds TrueType faces by name in the PDF, but may draw CFF bold faces as unnamed Type3 shapes."""
+    want, found = family.casefold(), {}
+    for d in dirs if dirs is not None else font_dirs():
+        if not d.is_dir():
+            continue
+        for p in (d.rglob("*") if d.name != "Fonts" else d.iterdir()):
+            if p.suffix.lower() not in (".ttf", ".otf", ".ttc"):
+                continue
+            for face in font_faces(p):
+                if face["italic"] or want not in (face["family"].casefold(), face["family1"].casefold()):
+                    continue
+                old = found.get(face["weight"])
+                if old is None or (face["truetype"] and not old["truetype"]):
+                    found[face["weight"]] = face
+    return found
+
+
+def font_chars(face: dict) -> set[int]:
+    """Characters a face can draw (cmap formats 4 and 12)."""
+    chars = set()
+    with open(face["path"], "rb") as f:
+        off, ln = face["cmap"]
+        f.seek(off)
+        cm = f.read(ln)
+    n = struct.unpack(">H", cm[2:4])[0]
+    for i in range(n):
+        pid, eid, sub = struct.unpack(">HHI", cm[4 + 8 * i:12 + 8 * i])
+        fmt = struct.unpack(">H", cm[sub:sub + 2])[0]
+        if fmt == 4:
+            segs = struct.unpack(">H", cm[sub + 6:sub + 8])[0] // 2
+            ends = struct.unpack(f">{segs}H", cm[sub + 14:sub + 14 + 2 * segs])
+            starts = struct.unpack(f">{segs}H", cm[sub + 16 + 2 * segs:sub + 16 + 4 * segs])
+            for a, b in zip(starts, ends):
+                chars.update(range(a, b + 1))
+        elif fmt == 12:
+            groups = struct.unpack(">I", cm[sub + 12:sub + 16])[0]
+            for g in range(groups):
+                a, b, _ = struct.unpack(">III", cm[sub + 16 + 12 * g:sub + 28 + 12 * g])
+                chars.update(range(a, b + 1))
+    chars.discard(0xFFFF)
+    return chars
+
+
+def font_css(font: str | None = None, size_adjust: float = 1.0, dirs: list[Path] | None = None) -> dict:
+    """@font-face rules that put an installed font first, as one family 'Report Sans' (Regular, SemiBold, Bold).
+
+    Each face names the installed font (local()) and its file, so the browser draws exactly that file whether the font
+    is installed for this user only or for everyone. No font set: the template's default fonts, nothing added."""
     name = re.sub(r"[^\w .-]", "", font or "").strip()  # a font name only: no quotes or CSS
-    first = f"'{name}'," if name else ""
-    return {"FONT_FACE": faces, "FONT_H": f"{first}'IBM Plex Sans Thai',{FALLBACK}",
-            "FONT_B": f"{first}'IBM Plex Sans Thai Looped','IBM Plex Sans Thai',{FALLBACK}"}
+    if not name:
+        return {"FONT_FACE": "", "_faces": {}}
+    faces = find_font(name, dirs)
+    if not faces:
+        raise FontMissing(f'Report font "{name}" (report_font in {SETTINGS.name}, or --font) is not installed on this computer. '
+                          "Install it (Windows: right-click the font file, Install; Mac: ~/Library/Fonts) or remove "
+                          '"report_font" from the settings. Nothing was made.')
+    rules = []
+    for w, face in sorted(faces.items()):
+        weight = "500 600" if w == 600 and 500 not in faces else w
+        rules.append(f'@font-face{{font-family:"Report Sans";font-weight:{weight};font-style:normal;'
+                     f'src:local("{face["full"]}"),url("{face["path"].resolve().as_uri()}");size-adjust:{size_adjust * 100:g}%}}')
+    stack = f"'Report Sans',{DEFAULT_FONTS}"
+    rules.append(f":root{{--font-head:{stack};--font-body:{stack}}}")
+    return {"FONT_FACE": "\n".join(rules), "_faces": faces}
+
+
+def pdf_fonts(pdf: Path) -> list[str]:
+    """Names of the fonts embedded in a PDF (subset prefixes removed); "Type3" for unnamed drawn glyphs."""
+    raw = pdf.read_bytes()
+    names = {m.decode("latin-1") for m in re.findall(rb"/BaseFont\s*/(?:[A-Z]{6}\+)?([^\s/\[\]<>()]+)", raw)}
+    return sorted(names | ({"Type3"} if b"/Type3" in raw else set()))
+
+
+def check_pdf_fonts(pdf: Path, faces: dict) -> list[str]:
+    """Fonts in the PDF that are not the report font (each one is a fallback the reader would see)."""
+    ok = {f["ps"] for f in faces.values()}
+    return [n for n in pdf_fonts(pdf) if n not in ok]
+
+
+def missing_chars(page_html: str, faces: dict) -> list[str]:
+    """Characters in the report that the report font cannot draw (the browser would take them from another font)."""
+    regular = faces.get(400) or next(iter(faces.values()))
+    if not regular.get("cmap"):
+        return []
+    body = re.sub(r"<style.*?</style>|<[^>]+>", " ", page_html, flags=re.S)
+    have = font_chars(regular)
+    return sorted({c for c in html.unescape(body) if ord(c) > 32 and ord(c) not in have and c not in "\u00a0\u200b"})
 
 
 def tlen(s) -> int:
     """Visible length of Thai text: marks above and below a letter take no space of their own."""
     return len(THAI_MARKS.sub("", no_marks(s or "")))
+
+
+def heading(s) -> str:
+    """A heading whose lines break only at spaces: browsers break Thai inside a word ("กันสต็/อก", "คาเฟ่/ใบลม")."""
+    return " ".join(f'<span class="nb">{text(w)}</span>' for w in no_marks(s).split())
 
 
 def plain_marks(s) -> str:
@@ -170,14 +314,14 @@ class Meeting:
         pills = "".join(f"<span>{esc(k)} <b>{v}</b></span>" for k, v in meta if v)
         purpose = f'<p class="purpose"><b>{esc(l["purpose"])}:</b> {text(d["purpose"])}</p>' if d.get("purpose") else ""
         return (f'<header class="mast"><div class="kicker">{esc(l["report"])}{" · " + esc(kind) if kind else ""}{sample}</div>\n'
-                f'<h1>{text(d.get("title"))}</h1>\n{purpose}\n<div class="meta">{pills}</div></header>')
+                f'<h1>{heading(d.get("title"))}</h1>\n{purpose}\n<div class="meta">{pills}</div></header>')
 
     def strip(self) -> str:
         ts = self.strip_topics()
         if not ts:
             return ""
         boxes = "".join(f'<a class="c{self.color[t["id"]]}" href="#{esc(t["id"])}"><span class="n">{i + 1}</span>'
-                        f'<b>{esc(t.get("short") or t.get("title"))}</b><small>{text(t.get("story", ""))}</small></a>'
+                        f'<b>{heading(t.get("short") or t.get("title"))}</b><small>{text(t.get("story", ""))}</small></a>'
                         for i, t in enumerate(ts))
         return f'<nav class="strip" aria-label="{esc(self.l["strip"])}">{boxes}</nav>'
 
@@ -185,7 +329,7 @@ class Meeting:
         no = no.split(" · ")[0] if no.endswith(f" · {title}") else no  # the label would only repeat the title
         u = f'<span class="unit">{esc(unit)}</span>' if unit else ""
         return (f'<section id="{esc(sid)}" class="{cls}"><div class="band {band}"><span class="no">{esc(no)}</span>'
-                f'<h2>{text(title)}</h2>{u}</div>\n<div class="body">{body}</div></section>')
+                f'<h2>{heading(title)}</h2>{u}</div>\n<div class="body">{body}</div></section>')
 
     def summary(self) -> str:
         d, l = self.d, self.l
@@ -239,8 +383,10 @@ class Meeting:
             t = b["table"]
             right = set(t.get("right") or [])
             head = "".join(f'<th{" class=r" if i in right else ""}>{esc(c)}</th>' for i, c in enumerate(t.get("cols") or []))
+            cols = t.get("cols") or []
+            lab = lambda i: f' data-l="{esc(cols[i])}"' if i < len(cols) and cols[i] else ""  # column name on a phone
             rows = "".join(f'<tr{" class=hl" if r in (t.get("hl") or []) else ""}>'
-                           + "".join(f'<td{" class=r" if i in right else ""}>{text(c)}</td>' for i, c in enumerate(row)) + "</tr>"
+                           + "".join(f'<td{" class=r" if i in right else ""}{lab(i)}>{text(c)}</td>' for i, c in enumerate(row)) + "</tr>"
                            for r, row in enumerate(t.get("rows") or []))
             return f'<div class="tbl"><table><thead><tr>{head}</tr></thead><tbody>{rows}</tbody></table></div>'
         if "note" in b:
@@ -266,8 +412,8 @@ class Meeting:
         l, out, k = self.l, [], len(self.topics) + 3
         risks = self.d.get("risks") or []
         if risks:
-            lv = {"high": l["lv_high"], "medium": l["lv_medium"], "low": l["lv_low"]}
-            cards = "".join(f'<div class="{ {"high": "hi", "low": "lo"}.get(r.get("level"), "")}"><span class="lvl">{esc(lv.get(r.get("level"), ""))}'
+            lv = {"critical": l["labels"]["critical"], "high": l["lv_high"], "medium": l["lv_medium"], "low": l["lv_low"]}
+            cards = "".join(f'<div class="{ {"critical": "crit", "high": "hi", "low": "lo"}.get(r.get("level"), "")}"><span class="lvl">{esc(lv.get(r.get("level"), ""))}'
                             f'</span><strong>{text(r.get("title"))}</strong>{text(r.get("text"))}</div>' for r in risks)
             out.append(self.section("sr", f"{k:02d} · {l['risks']}", self.d.get("risks_title") or l["risks"], f'<div class="risks">{cards}</div>'))
             k += 1
@@ -285,12 +431,12 @@ class Meeting:
         items += [("sq", l["questions"], "")] if self.d.get("questions") else []
         return "\n".join(f'    <li><a href="#{esc(i)}"><i class="{c}"></i>{text(n)}</a></li>' for i, n, c in items)
 
-    def detailed(self, font: str | None = None) -> str:
+    def detailed(self, font: str | None = None, size_adjust: float = 1.0) -> str:
         page = (HERE / "report_template.html").read_text(encoding="utf-8")
         body = "\n".join([self.summary(), self.decisions(), *(self.topic(i, t) for i, t in enumerate(self.topics)), self.tail()])
         fill = {"LANG": self.lang, "TITLE": esc(no_marks(self.d.get("title"))), "TOC_LABEL": esc(self.l["toc"]), "TOC": self.toc(),
                 "HEADER": self.header(), "STRIP": self.strip(), "BODY": body, "FOOTER": "".join(f"<p>{text(s)}</p>" for s in self.sources()),
-                **font_css(font or self.d.get("font"))}
+                **font_css(font, size_adjust)}
         return re.sub(r"\{\{([A-Z_]+)\}\}", lambda m: fill[m.group(1)], page)
 
     # --- the plain copy: same content, no design ---------------------------------------------------
@@ -438,7 +584,7 @@ def browser() -> str | None:
     return next((str(c) for c in cands if c and Path(c).is_file()), None)
 
 
-def to_pdf(src: Path, pdf: Path, limit: int = 180) -> bool:
+def to_pdf(src: Path, pdf: Path, limit: int = 600) -> bool:
     """Print the report to an A4 PDF with a headless browser on its own profile (never the user's).
 
     The browser can stay open for minutes after the file is written, so we watch the file and close the
@@ -494,8 +640,15 @@ def build(src: Path, out: Path | None = None, stem: str | None = None, pdf: bool
     stem = stem or re.sub(r"_meeting$", "", src.stem)
     m = Meeting(d)
     s = settings()
+    report_font = report_font or s.get("report_font")
+    fc = font_css(report_font, float(s.get("report_font_size_adjust") or 1.0))  # stops here if the font is not installed
     files = {"detailed": out / f"{stem}_detailed.html", "plain": out / f"{stem}_plain.html", "mail": out / f"{stem}_executive.html"}
-    files["detailed"].write_text(m.detailed(report_font or s.get("report_font")), encoding="utf-8")
+    page = m.detailed(report_font, float(s.get("report_font_size_adjust") or 1.0))
+    files["detailed"].write_text(page, encoding="utf-8")
+    if fc["_faces"]:
+        lack = missing_chars(page, fc["_faces"])
+        if lack:
+            print(f"WARNING: the report font has no {' '.join(lack)}: write it in words (for example \"at least\" / \"ไม่ต่ำกว่า\")")
     files["plain"].write_text(m.plain(), encoding="utf-8")
     mail = m.mail(font or s.get("mail_font", MAIL_FONT), s.get("mail_size_pt", MAIL_PT))
     files["mail"].write_text(mail, encoding="utf-8")
@@ -505,10 +658,39 @@ def build(src: Path, out: Path | None = None, stem: str | None = None, pdf: bool
         print(f"WARNING: {p}")
     if pdf and to_pdf(files["detailed"], out / f"{stem}_report.pdf"):
         files["pdf"] = out / f"{stem}_report.pdf"
+        other = check_pdf_fonts(files["pdf"], fc["_faces"]) if fc["_faces"] else []
+        if other:
+            raise FontMissing(f"The PDF uses {', '.join(other)} besides the report font {report_font!r}: a character the font "
+                              "lacks, or a face the browser could not use. Fix the text or the font install and run again.")
+        print(f"PDF fonts: {', '.join(pdf_fonts(files['pdf']))}")
     n = len(m.strip_topics())
     print(f"Report: {files['detailed']}  ({len(m.topics)} topics, {'strip of ' + str(n) if n else 'no strip'}, "
           f"{len(m.actions)} actions, {len(m.blanks())} still to ask)")
     return files
+
+
+def fake_font(path: Path, family: str, sub: str, weight: int, italic: int, chars: str):
+    """A tiny made-up TrueType file (name, OS/2 and cmap tables only) for the self-test."""
+    full = family if sub == "Regular" else f"{family} {sub}"
+    recs = [(1, family), (2, sub), (4, full), (6, f"{family.replace(' ', '')}-{sub}")]
+    strings, rows = b"", b""
+    for nid, v in recs:
+        b = v.encode("utf-16-be")
+        rows += struct.pack(">HHHHHH", 3, 1, 0x409, nid, len(b), len(strings))
+        strings += b
+    name = struct.pack(">HHH", 0, len(recs), 6 + 12 * len(recs)) + rows + strings
+    os2 = struct.pack(">HhH", 4, 500, weight) + bytes(56) + struct.pack(">H", italic) + bytes(32)
+    cps = sorted({ord(c) for c in chars}) + [0xFFFF]
+    n = len(cps)
+    sub4 = (struct.pack(">HHHHHHH", 4, 16 + 8 * n, 0, 2 * n, 0, 0, 0) + struct.pack(f">{n}H", *cps) + b"\0\0"
+            + struct.pack(f">{n}H", *cps) + struct.pack(f">{n}H", *([1] * n)) + bytes(2 * n))
+    cmap = struct.pack(">HHHHI", 0, 1, 3, 1, 12) + sub4
+    tables = [(b"OS/2", os2), (b"cmap", cmap), (b"name", name)]
+    off, head, body = 12 + 16 * len(tables), struct.pack(">IHHHH", 0x10000, len(tables), 0, 0, 0), b""
+    for tag, data in tables:
+        head += tag + struct.pack(">III", 0, off + len(body), len(data))
+        body += data + bytes(-len(data) % 4)
+    path.write_bytes(head + body)
 
 
 def selftest():
@@ -531,15 +713,31 @@ def selftest():
     assert "{{" not in page and "&lt;x&gt;" in page and "<b>หลัก</b>" in page and 'class="down">แย่ลง' in page
     assert page.count('<a class="c') == 4 and 'href="#t4"' in page and "ตัวอย่างสมมติ" in page
     assert page.index('pri critical') < page.index('pri high') < page.index('pri medium')
-    assert '<img src="a b/x.jpg"' in page and '<img src="a b/x.jpg"' in m.plain()
+    assert '<td class=r data-l="b">2</td>' in page and '<img src="a b/x.jpg"' in page and '<img src="a b/x.jpg"' in m.plain()
     assert page.count('<footer><p>src</p></footer>') == 1 and "<p>a</p><p>b</p>" in Meeting({**d, "sources": ["a", "b"]}).detailed()
-    assert '<span class="nb">สต็อก</span>' in text("กันสต็อกไว้") and '<span class="no">07</span><h2>ความเสี่ยง' in page
+    assert '<span class="nb">สต็อก</span>' in text("กันสต็อกไว้") and '<span class="no">07</span><h2><span class="nb">ความเสี่ยง' in page
     assert page.count('class="blank"') == 3 and '<div class="dir">' in page
     assert Meeting({**d, "topics": d["topics"][:2]}).strip() == "" and Meeting({**d, "topics": d["topics"] * 2}).strip() == ""
-    fc = font_css("My Font';x")
-    assert fc["FONT_H"].startswith("'My Fontx','IBM Plex Sans Thai',") and "'IBM Plex Sans Thai Looped'" in fc["FONT_B"]
-    assert fc["FONT_FACE"].count("@font-face") == len(FACES) and "file:" in fc["FONT_FACE"] and "@font-face" in page
-    assert "'Sarabun'," in m.detailed("Sarabun") and "3&nbsp;รอบ" in text("3 รอบ") and "1 2" in text("1 2")
+    assert '@font-face{' not in page and "3&nbsp;รอบ" in text("3 รอบ") and "1 2" in text("1 2")
+    assert '<h1><span class="nb">ทดสอบ</span> <span class="nb">&lt;x&gt;</span></h1>' in page and "class=\"hi\"" in page
+    assert 'class="crit"' in Meeting({**d, "risks": [{"level": "critical", "title": "r", "text": "t"}]}).detailed()
+    with tempfile.TemporaryDirectory() as t:  # a made-up font "Test Sans" in three weights, plus an italic to skip
+        for sub, w, it in (("Regular", 400, 0), ("SemiBold", 600, 0), ("Bold", 700, 0), ("Italic", 400, 1)):
+            fake_font(Path(t) / f"TestSans-{sub}.ttf", "Test Sans", sub, w, it, "กขabc5")
+        faces = find_font("test sans", [Path(t)])
+        assert sorted(faces) == [400, 600, 700] and faces[600]["ps"] == "TestSans-SemiBold" and not faces[400]["italic"]
+        fc = font_css("Test Sans';", 1.3, [Path(t)])["FONT_FACE"]
+        assert fc.count("@font-face") == 3 and 'font-weight:500 600' in fc and 'local("Test Sans Bold"),url("file:' in fc
+        assert "size-adjust:130%" in fc and "--font-head:'Report Sans','Leelawadee UI'" in fc and "';" not in fc
+        assert missing_chars("<style>≥</style><p>กข abc ≥ 5 ข้อ</p>", faces) == ["อ", "\u0e49", "≥"]
+        try:
+            font_css("No Such Font", 1, [Path(t)])
+            raise AssertionError("a missing font must stop the run")
+        except FontMissing as e:
+            assert "not installed" in str(e)
+        pdf = Path(t) / "x.pdf"
+        pdf.write_bytes(b"<</BaseFont/ABCDEF+TestSans-Bold>> <</BaseFont /TimesNewRomanPSMT>> /Subtype/Type3")
+        assert check_pdf_fonts(pdf, faces) == ["TimesNewRomanPSMT", "Type3"]
     assert tlen("สต็อก") == 4 and tlen("ที่ประชุม") == 6
     long = Meeting({**d, "topics": [{**t, "story": "ก" * 30} for t in d["topics"]]})
     assert sum("strip" in g for g in long.gaps()) == 4, long.gaps()
@@ -561,7 +759,12 @@ def selftest():
     with tempfile.TemporaryDirectory() as t:
         j = Path(t) / "x_meeting.json"
         j.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
-        files = build(j, pdf=False)
+        global SETTINGS
+        SETTINGS, keep = Path(t) / "none.json", SETTINGS  # this PC's own settings play no part in the test
+        try:
+            files = build(j, pdf=False)
+        finally:
+            SETTINGS = keep
         assert sorted(f.name for f in files.values()) == ["x_detailed.html", "x_executive.html", "x_plain.html"]
     print("selftest ok")
 
@@ -573,7 +776,7 @@ def main():
     ap.add_argument("--stem")
     ap.add_argument("--no-pdf", action="store_true")
     ap.add_argument("--mail-font")
-    ap.add_argument("--font", help="an installed font to use for this report instead of IBM Plex Sans Thai")
+    ap.add_argument("--font", help='an installed font for this report (overrides "report_font" in the settings)')
     a = ap.parse_args()
     src = Path(a.json.strip().strip('"')).expanduser().resolve()
     build(src, a.out, a.stem, not a.no_pdf, a.mail_font, a.font)

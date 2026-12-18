@@ -1,7 +1,7 @@
 """Turn the summary HTML into an Outlook draft (.eml) with its slide images embedded inline.
 
 Usage: make_email.py <summary .html> [--attach <file>]...  -> <same name>.eml next to it (repeat --attach)
-       make_email.py --standalone <report .html>         -> rewrites it in place with images and fonts as data: URIs
+       make_email.py --standalone <report .html>         -> rewrites it in place with images as data: URIs
 .eml:  Subject = the HTML <title>. Local <img src="relative/path.jpg">
 files are attached as inline (cid:) parts, so pictures survive where copy-paste from a browser drops them.
 Double-click the .eml: Outlook opens it as an editable unsent draft (X-Unsent: 1).
@@ -16,12 +16,11 @@ from email.message import EmailMessage
 from email.policy import SMTP
 from email.utils import make_msgid
 from pathlib import Path
-from urllib.parse import unquote, urlparse
-from urllib.request import url2pathname
+from urllib.parse import unquote
 
 IMG = re.compile(r'(<img\b[^>]*?\bsrc=")([^":]+)(")', re.I)  # relative paths only: skips http:, data:, cid:
 TITLE = re.compile(r"<title>(.*?)</title>", re.I | re.S)
-FONT = re.compile(r'(url\(")(file:[^"]+\.woff2)("\))', re.I)  # the report's bundled fonts (report.py font_css)
+FONT = re.compile(r',url\("file:[^"]+"\)', re.I)  # the path to an installed font file (report.py font_css)
 PREVIEW = re.compile(r"<!--preview-->.*?<!--/preview-->\n?", re.S)  # same marker as report.py: preview-only parts
 
 
@@ -32,16 +31,10 @@ def local_image(html_path: Path, rel: str) -> Path:
     return img
 
 
-def local_font(uri: str) -> Path:
-    f = Path(url2pathname(unquote(urlparse(uri).path)))
-    if not f.is_file():
-        sys.exit(f"Font not found: {f}")
-    return f
-
-
 def standalone(html_path: Path) -> int:
-    """Inline every local <img> and bundled font as a data: URI so the single .html file can be attached/forwarded.
-    Returns the number of images; the fonts go in too, so the copy someone else opens keeps the report's look."""
+    """Inline every local <img> as a data: URI so the single .html file can be attached/forwarded. Returns the number
+    of images. Font files are never copied in (a font's license may not allow it, and it may not be ours to share):
+    the path to this PC's font file is dropped, the installed font's name stays, so a reader who has it sees it."""
     src = html_path.read_text(encoding="utf-8")
     n = 0
 
@@ -52,11 +45,7 @@ def standalone(html_path: Path) -> int:
         mime = mimetypes.guess_type(img.name)[0] or "image/jpeg"
         return f"{m.group(1)}data:{mime};base64,{base64.b64encode(img.read_bytes()).decode()}{m.group(3)}"
 
-    def font_data(m):
-        data = base64.b64encode(local_font(m.group(2)).read_bytes()).decode()
-        return f"{m.group(1)}data:font/woff2;base64,{data}{m.group(3)}"
-
-    html_path.write_text(FONT.sub(font_data, IMG.sub(to_data, src)), encoding="utf-8")
+    html_path.write_text(FONT.sub("", IMG.sub(to_data, src)), encoding="utf-8")
     return n
 
 
@@ -119,12 +108,11 @@ if __name__ == "__main__":
             inlined = (d / "s.html").read_text(encoding="utf-8")
             assert inlined.count("data:image/jpeg;base64,") == 2 and "https://x/y.png" in inlined
             assert standalone(d / "s.html") == 0  # idempotent: data: URIs are skipped
-            (d / "f.woff2").write_bytes(b"wOF2fake")
-            (d / "font.html").write_text(f'<style>@font-face{{src:local("F"),url("{(d / "f.woff2").as_uri()}") format("woff2")}}</style>',
+            (d / "font.html").write_text(f'<style>@font-face{{src:local("F"),url("{(d / "f x.ttf").as_uri()}");size-adjust:130%}}</style>',
                                          encoding="utf-8")
             standalone(d / "font.html")
             font = (d / "font.html").read_text(encoding="utf-8")
-            assert "data:font/woff2;base64," + base64.b64encode(b"wOF2fake").decode() in font and "file:" not in font
+            assert 'src:local("F");size-adjust' in font and "file:" not in font and "base64" not in font
             (d / "m.html").write_text("<title>t</title><!--preview--><p>PREVIEWBAR</p><!--/preview-->\n<p>BODY</p>", encoding="utf-8")
             from email import message_from_bytes
             from email.policy import default
