@@ -68,8 +68,10 @@ type** from the transcript / slides, then fill the JSON. Drop what is empty, nev
 1. **Header**: meeting name, date, time, attendees, and a **purpose** line; `next_meeting` when one was set.
 2. **Story strip**: 3 to 5 colored arrow boxes under the header, one per topic, same words and colors as the topic sections,
    each a link to its section. report.py draws it only for 3 to 5 topics (a short or one-topic meeting has none).
-   Each box: `short` (1 to 3 words, at most about 12 Thai characters) and `story` (one line: what happened, with its number;
-   at most about 22 Thai characters, so it fits one line in the PDF too).
+   Each box: `short` (1 to 3 words) and `story` (one line: what happened, with its number). Write each to fit one line, in
+   whole words, never cut: with 3 boxes `short` at most 17 and `story` at most 24 Thai characters, with 4 boxes 12 and 16,
+   with 5 boxes 8 and 11 (marks above or below a letter do not count). report.py warns when a line is longer; shorten
+   the words, do not cut them. Dates and numbers stay with their unit ("21 ธ.ค.", "3 รอบ"): report.py keeps them on one line.
 3. **Executive summary**: one main `takeaway` sentence, then 3 to 5 `summary` points (bold label + one sentence). A point
    about one topic uses that topic's `short` as its `label`, word for word, so page one matches the strip. Items 1 to 3
    must fit on page one; Critical actions are listed under them by report.py.

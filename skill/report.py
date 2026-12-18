@@ -38,9 +38,11 @@ MAX_TOPIC_COLORS = 5
 DEFAULT_FONTS = "'Leelawadee UI','Noto Sans Thai',sans-serif"
 THAI_MARKS = re.compile("[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E]")  # vowels and tone marks above or below: no width of their own
 REPEAT_MIN = 12  # characters an ask shares with a blank action's task before it counts as asking the same thing twice
-STRIP_MAX = {"short": 12, "story": 22}
+# Visible Thai characters that fit one line of a strip box, by number of boxes: measured on the narrowest box (A4 PDF,
+# and a desktop window 1180 px or wider) with the widest of the default and a size-adjusted report font, minus one.
+STRIP_MAX = {3: {"short": 17, "story": 24}, 4: {"short": 12, "story": 16}, 5: {"short": 8, "story": 11}}
 KEEP_ROWS = 8  # tables up to this many rows stay on one PDF page
-PHRASE_MAX = 20  # a space-separated phrase up to this many Thai characters never breaks inside (takeaway)  # visible Thai characters that fit one line of an A4 strip box
+PHRASE_MAX = 20  # a space-separated phrase up to this many Thai characters never breaks inside (takeaway, strip line)
 PRIORITY = ("critical", "high", "medium")
 TYPES = {"th": {"visit": "เยี่ยมลูกค้า / ลงพื้นที่", "finance": "งบประมาณ / การเงิน", "project": "ติดตามโครงการ",
                 "strategy": "กลยุทธ์", "general": "ประชุมทีม"},
@@ -82,17 +84,37 @@ KEEP_WHOLE = re.compile("(สต็อก|สต๊อก|สต็อค|ล็
                         "|เดดไลน์|ฟีดแบ็ก|คอนเฟิร์ม|มาร์จิ้น|มาร์จิน|แคมเปญ|แบรนด์|บัดเจ็ต|โลจิสติกส์|โคเวิร์กกิ้ง)")
 
 
+MONTHS = ("ม.ค.|ก.พ.|มี.ค.|เม.ย.|พ.ค.|มิ.ย.|ก.ค.|ส.ค.|ก.ย.|ต.ค.|พ.ย.|ธ.ค.|มกราคม|กุมภาพันธ์|มีนาคม|เมษายน|พฤษภาคม|มิถุนายน"
+          "|กรกฎาคม|สิงหาคม|กันยายน|ตุลาคม|พฤศจิกายน|ธันวาคม|Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|June?"
+          "|July?|Aug(?:ust)?|Sep(?:t|tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?")
+# A date ("วันที่ 21 ธ.ค.", "8-10 ม.ค. 2570") or a number with the short word after it ("3 รอบ", "20 กก."): one unit,
+# because browsers break "21 / ธ.ค." and inside "วัน / ที่".
+UNIT = re.compile(rf"(?P<date>(?:วันที่\s?)?\d{{1,2}}(?:\s?[-–]\s?\d{{1,2}})?\s?(?:{MONTHS.replace('.', r'\.')})(?![A-Za-z])"
+                  rf"(?:\s(?:25|20)\d\d(?!\d))?)|(?P<num>\d[\d,.:/]*%?)[ \u00a0](?P<word>[^\s<&\d][^\s<]*)")
+UNIT_WORD_MAX = 8  # a longer word after a number only gets a no-break space, so a line can still break inside it
+
+
 def esc(s) -> str:
     return html.escape(str(s if s is not None else ""), quote=True)
 
 
+def units(h: str) -> str:
+    """Keep dates and number-plus-unit together in rendered text (tags are left alone)."""
+    def one(m):
+        if m.group("date"):
+            return f'<span class="nb">{m.group("date")}</span>'
+        if tlen(html.unescape(m.group("word"))) <= UNIT_WORD_MAX:
+            return f'<span class="nb">{m.group("num")} {m.group("word")}</span>'
+        return f'{m.group("num")}&nbsp;{m.group("word")}'
+    return "".join(p if p.startswith("<") else UNIT.sub(one, p) for p in re.split(r"(<[^>]*>)", h))
+
+
 def text(s) -> str:
-    """Escaped text with the two allowed marks: **bold** and !!red!!."""
+    """Escaped text with the two allowed marks: **bold** and !!red!!; dates and numbers stay with their unit."""
     t = esc(s)
     t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
     t = re.sub(r"!!(.+?)!!", r'<span class="down">\1</span>', t)
-    t = re.sub(r"(?<=\d) (?=[^\s\d<])", "&nbsp;", t)  # a number stays with the word after it ("3 รอบ", "21 ธ.ค.")
-    return KEEP_WHOLE.sub(r'<span class="nb">\1</span>', t)
+    return KEEP_WHOLE.sub(r'<span class="nb">\1</span>', units(t))
 
 
 class FontMissing(SystemExit):
@@ -326,7 +348,7 @@ class Meeting:
         kind = TYPES[self.lang].get(d.get("type"), d.get("type") or "")
         sample = f'<span class="sample">{esc(l["sample"])}</span>' if d.get("sample") else ""
         who = ", ".join(f'<span class="nb">{esc(a)}</span>' if len(a) <= 40 else esc(a) for a in d.get("attendees") or [])
-        meta = [(l["date"], esc(d.get("date"))), (l["time"], esc(d.get("time"))), (l["next_meeting"], esc(d.get("next_meeting"))),
+        meta = [(l["date"], units(esc(d.get("date")))), (l["time"], units(esc(d.get("time")))), (l["next_meeting"], units(esc(d.get("next_meeting")))),
                 (l["who"], who), (l["source"], esc(d.get("source")))]
         pills = "".join(f"<span>{esc(k)} <b>{v}</b></span>" for k, v in meta if v)
         purpose = f'<p class="purpose"><b>{esc(l["purpose"])}:</b> {text(d["purpose"])}</p>' if d.get("purpose") else ""
@@ -338,7 +360,7 @@ class Meeting:
         if not ts:
             return ""
         boxes = "".join(f'<a class="c{self.color[t["id"]]}" href="#{esc(t["id"])}"><span class="n">{i + 1}</span>'
-                        f'<b>{heading(t.get("short") or t.get("title"))}</b><small>{text(t.get("story", ""))}</small></a>'
+                        f'<b>{heading(t.get("short") or t.get("title"))}</b><small>{phrases(text(t.get("story", "")))}</small></a>'
                         for i, t in enumerate(ts))
         return f'<nav class="strip" aria-label="{esc(self.l["strip"])}">{boxes}</nav>'
 
@@ -357,7 +379,7 @@ class Meeting:
         body = f'<p class="takeaway">{phrases(text(d.get("takeaway")))}</p>' + (f'<ol class="parts">{"".join(parts)}</ol>' if parts else "")
         crit = [a for a in self.actions if a.get("priority") == "critical"]
         if crit:
-            items = "".join(f"<li>{text(a.get('task'))} · {esc(a.get('owner') or l['blank'])} · {esc(a.get('due') or l['blank'])}</li>"
+            items = "".join(f"<li>{text(a.get('task'))} · {esc(a.get('owner') or l['blank'])} · {units(esc(a.get('due') or l['blank']))}</li>"
                             for a in crit)
             body += f'<div class="urgent"><div class="h">{esc(l["urgent"])}</div><ul>{items}</ul></div>'
         return self.section("s1", f"01 · {l['summary']}", d.get("summary_title") or l["summary"], body)
@@ -373,7 +395,7 @@ class Meeting:
             rows = "".join(f'<tr><td><span class="pri {esc(a.get("priority", "medium"))}">'
                            f'{esc(l["labels"].get(a.get("priority"), a.get("priority") or ""))}</span></td>'
                            f'<td>{text(a.get("task"))}{self.tag(a.get("topic"))}</td><td data-l="{esc(l["owner"])}">{esc(a["owner"]) if a.get("owner") else blank}</td>'
-                           f'<td class="due" data-l="{esc(l["due"])}">{esc(a["due"]) if a.get("due") else blank}</td></tr>' for a in self.actions)
+                           f'<td class="due" data-l="{esc(l["due"])}">{units(esc(a["due"])) if a.get("due") else blank}</td></tr>' for a in self.actions)
             body += (f"<h3>{esc(l['actions'])}</h3><div class=\"tbl acts\"><table><thead><tr><th>{esc(l['pri'])}</th><th>{esc(l['task'])}</th>"
                      f"<th>{esc(l['owner'])}</th><th>{esc(l['due'])}</th></tr></thead><tbody>{rows}</tbody></table></div>"
                      f'<p class="src">{esc(l["pri_note"])}</p>')
@@ -394,7 +416,7 @@ class Meeting:
             return f'<dl class="profile">{"".join(f"<dt>{esc(k)}</dt><dd>{text(v)}</dd>" for k, v in b["profile"])}</dl>'
         if "kpis" in b:
             return '<div class="kpis">' + "".join(
-                f'<div class="kpi{" alert" if k.get("alert") else ""}"><div class="k">{esc(k.get("k"))}</div><b>{esc(k.get("v"))}</b>'
+                f'<div class="kpi{" alert" if k.get("alert") else ""}"><div class="k">{esc(k.get("k"))}</div><b>{units(esc(k.get("v")))}</b>'
                 f'<div class="d">{text(k.get("d", ""))}</div></div>' for k in b["kpis"]) + "</div>"
         if "table" in b:
             t = b["table"]
@@ -571,8 +593,10 @@ class Meeting:
         out = [f"the mail's Next steps lists {len(self.actions) - self.left_out()} of {len(self.actions)} actions; "
                "list them all (a row now says how many are left out)"] if self.left_out() else []
         out += [f"topic {t.get('short') or t.get('title')!r} has no direction (ทิศทาง)" for t in self.topics if not t.get("direction")]
-        out += [f"strip box {t.get(k)!r}: {k} is {tlen(t.get(k))} characters, keep it to {n} so it fits one line"
-                for t in self.strip_topics() for k, n in STRIP_MAX.items() if tlen(t.get(k)) > n]
+        ts = self.strip_topics()
+        out += [f"strip box {t.get(k)!r}: {k} is {tlen(t.get(k))} characters; with {len(ts)} boxes keep it to {n} "
+                "so it fits one line (a longer one wraps to a second line)"
+                for t in ts for k, n in STRIP_MAX.get(len(ts), {}).items() if tlen(t.get(k)) > n]
         return out + [f"{where} {q!r} asks again about the action {task!r}, whose blank owner or date is already in the "
                       "still-to-ask list: remove it" for where, q, task in self.repeats()]
 
@@ -752,7 +776,14 @@ def selftest():
     assert '<span class="nb">สต็อก</span>' in text("กันสต็อกไว้") and '<span class="no">07</span><h2><span class="nb">ความเสี่ยง' in page
     assert page.count('class="blank"') == 3 and '<div class="dir">' in page
     assert Meeting({**d, "topics": d["topics"][:2]}).strip() == "" and Meeting({**d, "topics": d["topics"] * 2}).strip() == ""
-    assert '@font-face{' not in page and "3&nbsp;รอบ" in text("3 รอบ") and "1 2" in text("1 2")
+    assert '@font-face{' not in page and '<span class="nb">3 รอบ</span>' in text("3 รอบ") and "1 2" in text("1 2")
+    # dates and numbers keep their unit, never "21 / ธ.ค." or "วัน / ที่ 21 ธ.ค." (tags and long words left alone)
+    assert '<span class="nb">วันที่ 21 ธ.ค.</span>' in text("ประชุมวันที่ 21 ธ.ค. ที่ร้าน")
+    assert '<span class="nb">8-10 ม.ค. 2570</span>' in text("ส่ง 8-10 ม.ค. 2570") and '<span class="nb">21 Dec</span>' in text("by 21 Dec")
+    assert '<span class="nb">21 ธ.ค.</span> <span class="nb">10 ครั้ง</span>' in text("21 ธ.ค. 10 ครั้ง")
+    assert "3&nbsp;รอบเพราะลูกค้ายังไม่ยืนยัน" in text("3 รอบเพราะลูกค้ายังไม่ยืนยัน")
+    assert units('<a href="#t 21 ธ.ค.">5 วัน</a>') == '<a href="#t 21 ธ.ค."><span class="nb">5 วัน</span></a>'
+    assert '<span class="nb">ก่อน</span>' not in units("ก่อน 8 ม.ค.") and units("ก่อน 8 ม.ค.") == 'ก่อน <span class="nb">8 ม.ค.</span>'
     assert '<h1><span class="nb">ทดสอบ</span> <span class="nb">&lt;x&gt;</span></h1>' in page and "class=\"hi\"" in page
     assert 'class="crit"' in Meeting({**d, "risks": [{"level": "critical", "title": "r", "text": "t"}]}).detailed()
     with tempfile.TemporaryDirectory() as t:  # a made-up font "Test Sans" in three weights, plus an italic to skip
@@ -775,6 +806,9 @@ def selftest():
     assert tlen("สต็อก") == 4 and tlen("ที่ประชุม") == 6
     long = Meeting({**d, "topics": [{**t, "story": "ก" * 30} for t in d["topics"]]})
     assert sum("strip" in g for g in long.gaps()) == 4, long.gaps()
+    fit4 = Meeting({**d, "topics": [{**t, "story": "ส่งช้า 3 จาก 8 รอบ"} for t in d["topics"][:4]]})  # 16 characters
+    fit5 = Meeting({**d, "topics": [{**t, "id": f"x{i}", "story": "ส่งช้า 3 จาก 8 รอบ"} for i, t in enumerate(d["topics"][:4] * 2)][:5]})
+    assert not [g for g in fit4.gaps() if "strip" in g] and sum("with 5 boxes" in g for g in fit5.gaps()) == 5, fit5.gaps()
     again = Meeting({**d, "actions": [{"priority": "high", "task": "ทำข้อเสนอต่อสัญญาให้ลูกค้า", "due": "8 ม.ค."}],
                      "still_to_ask": ["ใครทำข้อเสนอต่อสัญญา"], "questions": ["จะเพิ่มช่างคนที่ 2 หรือไม่"]})
     assert [w for w, _, _ in again.repeats()] == ["still_to_ask"] and "asks again" in again.gaps()[-1]

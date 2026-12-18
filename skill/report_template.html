@@ -51,7 +51,7 @@ a{color:inherit}
 nav.toc{position:sticky;top:24px;align-self:start;padding-top:48px}
 .toc .label{font:600 12px/1 var(--font-head);letter-spacing:.1em;color:var(--muted);margin-bottom:12px}
 .toc ol{list-style:none;margin:0;padding:0}
-.toc a{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:6px 10px;margin:1px 0;border-radius:6px;text-decoration:none;color:var(--ink-2);font-size:14px;line-height:1.35}
+.toc a{display:block;padding:6px 10px 6px 28px;text-indent:-18px;margin:1px 0;border-radius:6px;text-decoration:none;color:var(--ink-2);font-size:14px;line-height:1.35}
 .toc a i{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:10px;vertical-align:1px}
 .toc a i:not([class^=c]){background:var(--navy)}
 .toc a:hover{background:var(--tint)}
@@ -78,8 +78,9 @@ main{min-width:0}
 .strip a:last-child{clip-path:polygon(0 0,100% 0,100% 100%,0 100%,20px 50%);padding-right:18px}
 .strip a:only-child{clip-path:none}
 .strip .n{font:500 12px/1 var(--font-head);opacity:.75;letter-spacing:.04em}
-.strip b{display:block;font:600 16px/1.35 var(--font-head);margin:5px 0 2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.strip small{display:block;font:400 13.5px/1.45 var(--font-body);opacity:.92;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* One line each, by length (report.py STRIP_MAX); a line that is still too long wraps to a second line, never cut off with "..." */
+.strip b{display:block;font:600 16px/1.35 var(--font-head);margin:5px 0 2px}
+.strip small{display:block;font:400 13.5px/1.45 var(--font-body);opacity:.92}
 .strip a:hover{filter:brightness(1.08)}
 
 /* ---------- sections: one thin frame, full band ---------- */
@@ -172,7 +173,6 @@ footer{font-size:13px;color:var(--muted);padding-top:16px;margin-top:28px;border
   nav.toc{display:none}
   .strip{flex-direction:column;gap:4px}
   .strip a,.strip a:first-child,.strip a:last-child{flex:none;margin-left:0;clip-path:none;border-radius:6px;padding:10px 14px}
-  .strip b,.strip small{white-space:normal}
   .risks{grid-template-columns:1fr}
   .kpi+.kpi{border-left:0;padding-left:0}
   .kpis{grid-template-columns:1fr}
@@ -224,7 +224,7 @@ footer{font-size:13px;color:var(--muted);padding-top:16px;margin-top:28px;border
   thead{display:table-header-group}
   a{text-decoration:none}
 }
-/* Lines that hide overflow (strip, contents) get room for Thai marks stacked above the letters (ปั้น, กี้):
+/* Strip and contents lines get room for Thai marks stacked above the letters (ปั้น, กี้):
    a tight line box cuts off the tone mark. */
 .strip b{line-height:1.75;margin:2px 0 0} .strip small{line-height:1.7} .toc a{line-height:1.6;padding-top:4px;padding-bottom:4px}
 /* action table: the task gets the room */
