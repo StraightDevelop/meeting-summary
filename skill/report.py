@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -319,8 +320,8 @@ class Meeting:
                                         for a in self.actions]
         cell = f"border:1px solid #BFC5CE;padding:6px 8px;font-size:{pt}pt;vertical-align:top"
         rows = "".join(f'<tr><td style="{cell}">{i + 1}</td><td style="{cell}">{plain_marks(s.get("action"))}</td>'
-                       f'<td style="{cell}">{esc(s.get("owner") or ml["blank"])}</td>'
-                       f'<td style="{cell}">{esc(s.get("timeline") or ml["blank"])}</td></tr>' for i, s in enumerate(steps))
+                       f'<td style="{cell};white-space:nowrap">{esc(s.get("owner") or ml["blank"])}</td>'
+                       f'<td style="{cell};white-space:nowrap">{esc(s.get("timeline") or ml["blank"])}</td></tr>' for i, s in enumerate(steps))
         head = "".join(f'<th align="left" style="{cell};background:#EEF0F3">{esc(x)}</th>'
                        for x in (ml["num"], ml["action"], ml["owner"], ml["timeline"]))
         sections = "".join(
@@ -334,6 +335,9 @@ class Meeting:
                 "SECTIONS": sections, "NEXT_LABEL": esc(ml["next"]), "NEXT_HEAD": head, "NEXT_ROWS": rows,
                 "CLOSING": plain_marks(m.get("closing") or ml["attach"])}
         page = (HERE / "email_template.html").read_text(encoding="utf-8")
+        if self.d.get("sample"):  # a preview for the reader: marked as a sample, with the subject in view
+            page = page.replace("<p ", f'<p style="margin:0 0 16px;padding:8px 12px;background:#FFF4D6;color:#7A5300;font-size:{pt}pt">'
+                                f'<b>{esc(L[lang]["sample"])}</b><br>Subject: {{{{SUBJECT}}}}</p>\n<p ', 1)
         return re.sub(r"\{\{([A-Z_]+)\}\}", lambda x: fill[x.group(1)], page)
 
 
@@ -355,17 +359,43 @@ def browser() -> str | None:
     return next((str(c) for c in cands if c and Path(c).is_file()), None)
 
 
-def to_pdf(src: Path, pdf: Path) -> bool:
-    """Print the report to an A4 PDF with a headless browser on its own empty profile (never the user's)."""
+def to_pdf(src: Path, pdf: Path, limit: int = 180) -> bool:
+    """Print the report to an A4 PDF with a headless browser on its own profile (never the user's).
+
+    The browser can stay open for minutes after the file is written, so we watch the file and close the
+    browser we started (only that process tree) once the PDF stops growing."""
     exe = browser()
     if not exe:
         print("PDF skipped: no Edge or Chrome found (set MEETING_PDF_BROWSER)")
         return False
-    with tempfile.TemporaryDirectory() as prof:
-        cmd = [exe, "--headless=new", "--disable-gpu", "--no-first-run", f"--user-data-dir={prof}", "--no-pdf-header-footer",
-               "--virtual-time-budget=8000", f"--print-to-pdf={pdf}", src.resolve().as_uri()]
-        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        subprocess.run(cmd, capture_output=True, timeout=180, creationflags=flags)
+    try:
+        pdf.unlink(missing_ok=True)  # a new file is how we know this run finished
+    except OSError:
+        print(f"PDF failed: {pdf} is open in another program; close it and run again")
+        return False
+    prof = Path(tempfile.gettempdir()) / "meeting-summary-pdf-profile"  # reused, empty, never the user's profile
+    cmd = [exe, "--headless=new", "--disable-gpu", "--no-first-run", f"--user-data-dir={prof}", "--no-pdf-header-footer",
+           "--virtual-time-budget=8000", f"--print-to-pdf={pdf}", src.resolve().as_uri()]
+    # No pipes: the browser's helper processes inherit them and would keep a reader waiting.
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    end, last = time.monotonic() + limit, -1
+    while time.monotonic() < end and proc.poll() is None:
+        size = pdf.stat().st_size if pdf.is_file() else -1
+        if size > 1000 and size == last:
+            break
+        last = size
+        time.sleep(1)
+    if proc.poll() is None:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        else:
+            proc.kill()
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            pass  # still closing; the PDF is already complete
     ok = pdf.is_file() and pdf.stat().st_size > 1000
     print(f"PDF: {pdf}" if ok else f"PDF failed: {pdf} not written")
     return ok
