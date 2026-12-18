@@ -92,7 +92,7 @@ type** from the transcript / slides, then fill the JSON. Drop what is empty, nev
    point ("2 of 3 customers may leave before New Year") instead of the generic name.
 
 Colors: one color = one meaning (each topic its own color, set by report_template.html: teal, plum, sage, clay, indigo
-on a navy frame); red only for urgent items, a `critical` risk or numbers that got worse (`!!text!!`); a `high` risk is
+on a navy frame); red only for Critical / urgent items and a `critical` risk (a number that got worse, `!!text!!`, is bold, not red); a `high` risk is
 amber like a High action. Don't choose colors or fonts in the JSON. Write signs in words ("at least", "ไม่ต่ำกว่า",
 "up to") instead of symbols such as ≥ ≤ →: the report font may not have them, and report.py warns when it doesn't.
 A KPI gets `"alert": true` only when the meeting compared it with an earlier or target figure and it got worse; a count
@@ -126,7 +126,7 @@ page, a report). When everything comes from the meeting, the header and the foot
            "next_steps": [{"action": "…", "owner": "", "timeline": ""}], "closing": "…"}
 }
 ```
-Text is plain text (HTML is escaped); two marks are allowed: `**bold**` and `!!red!!`.
+Text is plain text (HTML is escaped); two marks are allowed: `**bold**` and `!!worse!!` (a number that got worse; bold).
 
 Reader rules (approved by the user 2026-11-20; still in force):
 - **Every number states its unit, period and comparison basis** (`unit`, a KPI label or the table header). A growth % never stands alone.

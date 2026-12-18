@@ -13,7 +13,7 @@ Writes, next to the JSON (or in --out), with <stem> = the JSON's name without "_
 
 Whoever writes the summary (the app's Claude run, or a bot from notes in chat) fills only the JSON (schema in SKILL.md);
 this file draws it, so every report has the same structure and look. Text fields are plain text: HTML is escaped.
-Two marks are allowed in text: **bold** and !!red!! (red only for urgent items or numbers that got worse).
+Two marks are allowed in text: **bold** and !!worse!! (a number that got worse: bold, not red; red means Critical).
 """
 import argparse
 import html
@@ -42,7 +42,9 @@ REPEAT_MIN = 12  # characters an ask shares with a blank action's task before it
 # and a desktop window 1180 px or wider) with the widest of the default and a size-adjusted report font, minus one.
 STRIP_MAX = {3: {"short": 17, "story": 24}, 4: {"short": 12, "story": 16}, 5: {"short": 8, "story": 11}}
 KEEP_ROWS = 8  # tables up to this many rows stay on one PDF page
-PHRASE_MAX = 20  # a space-separated phrase up to this many Thai characters never breaks inside (takeaway, strip line)
+PHRASE_MAX = 14  # a space-separated phrase up to this many Thai characters never breaks inside (headings, takeaway, strip line);
+                 # a longer one may break, or it would run off a phone screen
+NAME_MAX = 20  # a name from the meeting (customer, person, topic) up to this many Thai characters never breaks inside
 PRIORITY = ("critical", "high", "medium")
 TYPES = {"th": {"visit": "เยี่ยมลูกค้า / ลงพื้นที่", "finance": "งบประมาณ / การเงิน", "project": "ติดตามโครงการ",
                 "strategy": "กลยุทธ์", "general": "ประชุมทีม"},
@@ -110,7 +112,7 @@ def units(h: str) -> str:
 
 
 def text(s) -> str:
-    """Escaped text with the two allowed marks: **bold** and !!red!!; dates and numbers stay with their unit."""
+    """Escaped text with the two allowed marks: **bold** and !!worse!!; dates and numbers stay with their unit."""
     t = esc(s)
     t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
     t = re.sub(r"!!(.+?)!!", r'<span class="down">\1</span>', t)
@@ -275,8 +277,11 @@ def tlen(s) -> int:
 
 
 def heading(s) -> str:
-    """A heading whose lines break only at spaces: browsers break Thai inside a word ("กันสต็/อก", "คาเฟ่/ใบลม")."""
-    return " ".join(f'<span class="nb">{text(w)}</span>' for w in no_marks(s).split())
+    """A heading whose lines break only at spaces: browsers break Thai inside a word ("กันสต็/อก", "คาเฟ่/ใบลม").
+    A long run with no space may still break (it would run off a phone screen), and a number keeps its next word ("3 ราย")."""
+    words = re.sub(r"(?<!\S)(\d[\d,.:/%-]*) (?=\S)", "\\1\u00a0", no_marks(s)).split(" ")
+    return " ".join(f'<span class="nb">{text(w)}</span>' if tlen(w) <= PHRASE_MAX else text(w).replace("\u00a0", "&nbsp;")
+                    for w in words if w.strip())
 
 
 def phrases(h: str, most: int = PHRASE_MAX) -> str:
@@ -468,7 +473,7 @@ class Meeting:
         d = self.d
         found = [t.get("short") or "" for t in self.topics] + [a.get("owner") or "" for a in self.actions]
         found += [re.sub(r"\s*\(.*", "", str(x)) for x in d.get("attendees") or []]
-        return [n.strip() for n in found if n.strip() and " " not in n.strip() and 2 <= tlen(n.strip()) <= PHRASE_MAX]
+        return [n.strip() for n in found if n.strip() and " " not in n.strip() and 2 <= tlen(n.strip()) <= NAME_MAX]
 
     def toc(self) -> str:
         l = self.l
@@ -804,6 +809,10 @@ def selftest():
         pdf.write_bytes(b"<</BaseFont/ABCDEF+TestSans-Bold>> <</BaseFont /TimesNewRomanPSMT>> /Subtype/Type3")
         assert check_pdf_fonts(pdf, faces) == ["TimesNewRomanPSMT", "Type3"]
     assert tlen("สต็อก") == 4 and tlen("ที่ประชุม") == 6
+    # a heading keeps short phrases whole, lets a long run break (phone width) and ties a number to its next word
+    hd = heading("ลูกค้าทั้ง 3 รายต้องโทรถามเองว่าของหรือช่างจะไปถึงเมื่อไหร่")
+    assert hd.startswith('<span class="nb">ลูกค้าทั้ง</span> 3&nbsp;ราย') and hd.count('class="nb"') == 1, hd
+    assert heading("ส่ง 3 ราย") == '<span class="nb">ส่ง</span> <span class="nb"><span class="nb">3 ราย</span></span>', heading("ส่ง 3 ราย")
     long = Meeting({**d, "topics": [{**t, "story": "ก" * 30} for t in d["topics"]]})
     assert sum("strip" in g for g in long.gaps()) == 4, long.gaps()
     fit4 = Meeting({**d, "topics": [{**t, "story": "ส่งช้า 3 จาก 8 รอบ"} for t in d["topics"][:4]]})  # 16 characters

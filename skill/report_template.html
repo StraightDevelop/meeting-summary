@@ -6,7 +6,7 @@
 <title>{{TITLE}}</title>
 <!-- Filled by report.py from the meeting JSON: do not fill by hand.
      Color: 60 % white and light gray, 30 % navy, 10 % accents. One color = one meaning: each topic has its own muted color,
-     used the same in the story strip, its section band and its tags; red only for urgent items and numbers that got worse;
+     used the same in the story strip, its section band and its tags; red only for Critical / urgent items;
      one thin gold line under the report title and nowhere else.
      Type: three sizes only (title, takeaway and section titles, body) plus a small label size.
      Fonts: 'Leelawadee UI', then 'Noto Sans Thai'. A font installed on this computer and named in the local settings
@@ -43,7 +43,8 @@ h1,h2,h3,.strip b,.takeaway,.kpi b,.toc,.band .no,.pri,.tag,.lvl,.dir .h,th{font
 b,strong{font-weight:600}
 td,.num{font-variant-numeric:tabular-nums}
 a{color:inherit}
-.down{color:var(--crit);font-weight:600} .up{color:var(--pos);font-weight:600}
+.down{color:var(--ink);font-weight:600}  /* a worse number is bold, not red: red means Critical */
+ .up{color:var(--pos);font-weight:600}
 
 /* ---------- layout ---------- */
 .wrap{max-width:1180px;margin:32px auto 56px;background:var(--panel);border-radius:14px;
@@ -85,8 +86,8 @@ main{min-width:0}
 
 /* ---------- sections: one thin frame, full band ---------- */
 section{margin:32px 0 0;border:1px solid var(--line);border-radius:var(--r);overflow:hidden}
-.band{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;background:var(--navy);color:#fff;padding:12px 22px 13px}
-.band .no{font:500 12px/1 var(--font-head);letter-spacing:.06em;opacity:.75;flex-basis:100%}
+.band{display:flex;align-items:baseline;gap:12px;row-gap:3px;flex-wrap:wrap;background:var(--navy);color:#fff;padding:14px 22px 11px}
+.band .no{font:500 12px/1.6 var(--font-head);letter-spacing:.06em;opacity:.75;flex-basis:100%}
 .band h2{font:600 20px/1.45 var(--font-head);margin:0;flex:1 1 320px;text-wrap:balance}
 .band .unit{font:400 12.5px/1.6 var(--font-head);opacity:.85}
 .body{padding:18px 24px 20px}
@@ -119,6 +120,7 @@ ol.parts b{display:block}
 ol.dec{margin:0 0 6px;padding-left:22px}
 ol.dec li{padding:4px 0}
 .tag{display:inline-block;font:500 12px/1.6 var(--font-head);color:var(--tc,var(--navy));background:color-mix(in srgb,var(--tc,var(--navy)) 12%,#fff);border-radius:4px;padding:0 7px;margin-left:6px;vertical-align:1px;white-space:nowrap}
+td .tag{margin-left:0}   /* the space in the text keeps the gap; a wrapped tag lines up with the text */
 .tag.c1{--tc:var(--c1)} .tag.c2{--tc:var(--c2)} .tag.c3{--tc:var(--c3)} .tag.c4{--tc:var(--c4)} .tag.c5{--tc:var(--c5)}
 .tbl{margin:6px 0 10px;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
 table{border-collapse:collapse;width:100%;font-size:15px}
@@ -200,7 +202,7 @@ footer{font-size:13px;color:var(--muted);padding-top:16px;margin-top:28px;border
   .strip a{padding-top:7px;padding-bottom:8px}
   .strip b{font-size:11pt} .strip small{font-size:9pt} .strip .n{font-size:8pt}
   section{margin-top:14pt;box-decoration-break:clone;-webkit-box-decoration-break:clone}
-  .band{padding:7px 16px 8px}
+  .band{padding:8px 16px 6px}
   .band h2{font-size:14pt}
   .band .no{font-size:8pt}
   .body{padding:11px 16px 12px}
@@ -219,6 +221,8 @@ footer{font-size:13px;color:var(--muted);padding-top:16px;margin-top:28px;border
   #sr,#sq{break-inside:avoid}
   .tbl.keep{break-inside:avoid}             /* a short table is read as one: never split it */
   .dir{break-before:avoid}                 /* ทิศทาง never starts a page alone */
+  /* no list leaves one item alone at the top or bottom of a page (keeping a whole list together pushes boxes onto a new page) */
+  :is(ol.dec,ol.q,ul.facts,ol.parts)>li:nth-child(2),:is(ol.dec,ol.q,ul.facts,ol.parts)>li:last-child{break-before:avoid}
   .src{break-before:avoid;break-after:avoid}
   tr,figure,dl.profile,ul.facts>li,ol.dec li,ol.q li,.kpis,.dir,.note,.risks div,ol.parts>li,.urgent,.ask,.takeaway{break-inside:avoid}
   thead{display:table-header-group}
