@@ -2,3 +2,4 @@ __pycache__/
 .venv/
 models/
 skill/speed.json
+skill/settings.local.json

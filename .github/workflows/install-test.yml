@@ -42,6 +42,8 @@ jobs:
           $d = "$env:USERPROFILE\.claude\skills\meeting-summary"
           & "$d\.venv\Scripts\python.exe" "$d\transcribe.py" --selftest; if ($LASTEXITCODE) { throw 'transcribe selftest' }
           & "$d\.venv\Scripts\python.exe" "$d\app.py" --selftest; if ($LASTEXITCODE) { throw 'app selftest' }
+          & "$d\.venv\Scripts\python.exe" "$d\report.py" --selftest; if ($LASTEXITCODE) { throw 'report selftest' }
+          & "$d\.venv\Scripts\python.exe" "$d\make_email.py" --selftest; if ($LASTEXITCODE) { throw 'make_email selftest' }
 
       - name: Make a ~3 min test clip (TTS speech, plus a video copy) in a Thai-named folder
         run: |

@@ -18,7 +18,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox
 from tkinter import font as tkfont
 
-APP_VERSION = "1.3.0"  # bump with every release and add a line under "เวอร์ชัน" in README.md
+APP_VERSION = "1.4.0"  # bump with every release and add a line under "เวอร์ชัน" in README.md
 HERE = Path(__file__).resolve().parent
 PY = HERE / ".venv" / "Scripts" / "python.exe"
 SPEED = HERE / "speed.json"  # this machine's measured transcription speed + Claude minutes, for the estimate
@@ -40,6 +40,13 @@ PROMPT_PARTS = ("Use the meeting-summary skill on this meeting, recorded as {n} 
                 "It is ONE meeting: follow the multi-part section of SKILL.md, output stem `{stem}`. "
                 "Step 1 (transcript + slide frames) has already been run next to each file; continue from step 2. "
                 "Nobody is available to answer questions, so run every remaining step to the end. " + NO_OPEN)
+# Typed notes (.txt/.md) are their own transcript: no transcription, no slide frames.
+NOTES = {".txt", ".md"}
+PROMPT_NOTES = ("Use the meeting-summary skill on these typed meeting notes: {path}\n"
+                "The file is its own transcript, so step 1 does not apply (no transcription, no slide frames); "
+                "say \"transcription skipped: the input was text\" in your reply and continue from step 2. "
+                "Nobody is available to answer questions, so run every remaining step to the end. " + NO_OPEN)
+NOTES_IN_PARTS = " Files ending in .txt or .md are typed notes: each is its own transcript and has no slide frames."
 CLAUDE_TOOLS = ["Read", "Write", "Edit", "Glob", "Grep", "Bash", "PowerShell"]
 
 # Monochrome palette: white page, light-grey cards, black hero; colour only in status badges.
@@ -47,11 +54,12 @@ BG, CARD, INK, MUTED, TRACK, DIM = "#FFFFFF", "#F4F4F5", "#0A0A0A", "#8A8A8F", "
 BADGES = {"idle": ("#EFEFF1", "#6B6B70", "รอไฟล์"), "ready": ("#EFEFF1", INK, "พร้อมเริ่ม"), "run": ("#E8F0FE", "#3B7BEA", "กำลังทำงาน"),
           "ok": ("#E7F6EC", "#1E9E4A", "เสร็จแล้ว"), "fail": ("#FDECEC", "#D93A3A", "ไม่สำเร็จ")}
 STEPS = ["ถอดเสียง", "เขียนสรุป", "สรุปพร้อม"]
-OUTPUTS = [("_executive.html", "สรุปผู้บริหาร", "อ่านจบใน 3 นาที ตัวเลขสำคัญครบ"),
-           ("_detailed.html", "รายงานฉบับเต็ม", "ทุกหัวข้อ พร้อมภาพสไลด์จากคลิป"),
+OUTPUTS = [("_executive.html", "ร่างอีเมลสรุป (Meeting Recap)", "อ่านจบใน 5 นาที ไฟล์ .eml ข้างกันเปิดใน Outlook ได้"),
+           ("_detailed.html", "รายงานฉบับเต็ม", "ทุกหัวข้อ แยกสีตามเรื่อง พร้อมภาพสไลด์จากคลิป"),
+           ("_report.pdf", "รายงาน PDF", "ฉบับพิมพ์หรือแนบอีเมล หน้าแรกคือสรุปและงานเร่งด่วน"),
            ("_plain.html", "ฉบับข้อความล้วน", "ไม่มีดีไซน์ ก๊อปไปวางใน Word หรืออีเมลได้ทันที")]
 MAX_ROWS = 6  # more rows push the window past a 1080p laptop screen at 150%
-HINT = "วิดีโอหรือเสียง · ประชุมเดียวกันที่อัดไว้หลายไฟล์ ทยอยเพิ่มได้ แล้วค่อยกดเริ่มสรุป"
+HINT = "วิดีโอ เสียง หรือบันทึกที่พิมพ์ไว้ (.txt/.md) · ประชุมเดียวกันหลายไฟล์ ทยอยเพิ่มได้ แล้วค่อยกดเริ่มสรุป"
 SCALE = 1.0  # screen DPI / 96, set once the Tk root exists
 
 
@@ -185,7 +193,13 @@ def fit(text: str, measure, width: int) -> str:
     return head + "…" + tail
 
 
+def is_notes(path: Path) -> bool:
+    return path.suffix.lower() in NOTES
+
+
 def transcript_of(media: Path) -> Path:
+    if is_notes(media):
+        return media  # typed notes are their own transcript
     return media.with_name(f"{media.stem}_transcript.txt")  # transcribe.py reuses it, so no time needed
 
 
@@ -554,7 +568,8 @@ class App:
         if self.account is not None and not self.logged_in():
             return self.auth_action()  # log in first instead of failing 20 minutes later
         fs = filedialog.askopenfilenames(title="เลือกไฟล์ประชุม (ประชุมเดียวกันเลือกได้หลายไฟล์)", filetypes=[
-            ("คลิปประชุม", "*.mp4 *.mov *.mkv *.webm *.mp3 *.m4a *.wav"), ("ทุกไฟล์", "*.*")])
+            ("คลิปหรือบันทึกประชุม", "*.mp4 *.mov *.mkv *.webm *.mp3 *.m4a *.wav *.txt *.md"),
+            ("บันทึกที่พิมพ์ไว้", "*.txt *.md"), ("ทุกไฟล์", "*.*")])
         if fs:
             self.add([Path(f) for f in fs])
 
@@ -571,6 +586,9 @@ class App:
             self.hint.pack(fill="x", before=self.btns)
         self.pending = part_order(self.pending + new)
         for m in new:
+            if is_notes(m):  # no length to measure; -1 = "text", never blocks the start button
+                self.secs[m] = -1
+                continue
             threading.Thread(target=lambda m=m: self.q.put(("secs", (m, media_seconds(m)))), daemon=True).start()
         self.render_pending()
 
@@ -604,7 +622,7 @@ class App:
             x.bind("<Enter>", lambda e, x=x: x.configure(fg="white"))
             x.pack(side="right", padx=(px(10), 0))
             s = self.secs.get(m)
-            length = "…" if m not in self.secs else "?" if s is None else "เปิดไม่ได้" if not s else                 time.strftime("%H:%M:%S", time.gmtime(s))
+            length = "…" if m not in self.secs else "?" if s is None else "เปิดไม่ได้" if not s else "ข้อความ" if s < 0 else                 time.strftime("%H:%M:%S", time.gmtime(s))
             tk.Label(row, text=length, font=font(9), bg=INK, fg="#FF8A8A" if s == 0 else DIM).pack(side="right")
             name = f"{i + 1}. {m.name}" if len(self.pending) > 1 else m.name
             tk.Label(row, text=fit(name, self.name_font.measure, px(290)), font=self.name_font,
@@ -662,6 +680,10 @@ class App:
             for i, media in enumerate(medias):
                 part = f"ไฟล์ {i + 1}/{n} · " if n > 1 else ""
                 say("log", f"ไฟล์ {i + 1}/{n}: {media}")
+                if is_notes(media):
+                    say("log", "transcription skipped: the input was text")
+                    say("step", (0, (i + 1) / n))
+                    continue
                 say("status", part + "กำลังถอดเสียงและเก็บภาพสไลด์ในเครื่องนี้…")
 
                 audio = {}
@@ -707,8 +729,11 @@ class App:
 
             stem = output_stem(medias)
             t0 = time.time()
-            prompt = PROMPT.format(path=medias[0]) if n == 1 else PROMPT_PARTS.format(
-                n=n, stem=stem, paths="\n".join(f"{i + 1}. {m}" for i, m in enumerate(medias)))
+            if n == 1:
+                prompt = (PROMPT_NOTES if is_notes(medias[0]) else PROMPT).format(path=medias[0])
+            else:
+                prompt = PROMPT_PARTS.format(n=n, stem=stem, paths="\n".join(f"{i + 1}. {m}" for i, m in enumerate(medias)))
+                prompt += NOTES_IN_PARTS if any(is_notes(m) for m in medias) else ""
             run([claude_exe(), "-p", prompt, "--output-format", "stream-json", "--verbose",
                  "--permission-mode", "acceptEdits", "--allowedTools", *CLAUDE_TOOLS],
                 on_claude, cwd=str(medias[0].parent))
@@ -745,6 +770,9 @@ if __name__ == "__main__" and sys.argv[1:] == ["--selftest"]:
                  "[4/4] Transcribe ... done (00:01:29)"]:
         learn_speed(line, scratch)
     assert load_speed()["x"] == 8.7, load_speed()  # 773 s of audio in 89 s
+    assert transcript_of(Path("a/n.TXT")) == Path("a/n.TXT") and transcript_of(Path("a/x.m4a")) == Path("a/x_transcript.txt")
+    assert is_notes(Path("x.md")) and not is_notes(Path("x.mp4")) and "{path}" in PROMPT_NOTES
+    assert [o[0] for o in OUTPUTS] == ["_executive.html", "_detailed.html", "_report.pdf", "_plain.html"]
     assert fit("a.m4a", len, 42) == "a.m4a" and fit("x" * 60 + ".mp4", len, 42) == "x" * 33 + "…" + "x" * 4 + ".mp4"
     assert dur_th(20) == "20 นาที" and dur_th(75) == "1 ชม. 15 นาที" and dur_th(120) == "2 ชม."
     assert estimate_th(8, 21).startswith("ใช้เวลาประมาณ 8–21 นาที · เสร็จราว ")

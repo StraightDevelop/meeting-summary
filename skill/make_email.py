@@ -65,8 +65,9 @@ def build(html_path: Path, attach: list[Path] = ()) -> bytes:
         img = local_image(html_path, rel)
         subtype = {"jpg": "jpeg"}.get(img.suffix[1:].lower(), img.suffix[1:].lower())
         html_part.add_related(img.read_bytes(), "image", subtype, cid=cid, filename=img.name)
-    for f in attach:
-        msg.add_attachment(f.read_bytes(), "text", "html", filename=f.name)
+    for f in attach:  # the MIME type follows the file: the report PDF goes out as application/pdf
+        main_t, _, sub_t = (mimetypes.guess_type(f.name)[0] or "application/octet-stream").partition("/")
+        msg.add_attachment(f.read_bytes(), main_t, sub_t, filename=f.name)
     return msg.as_bytes(policy=SMTP)
 
 
@@ -97,13 +98,15 @@ if __name__ == "__main__":
             (d / "f x" / "a.jpg").write_bytes(b"\xff\xd8fake")
             (d / "s.html").write_text('<title>สรุป &amp; Budget</title><img src="f%20x/a.jpg"><img src="f%20x/a.jpg">'
                                       '<img src="https://x/y.png">', encoding="utf-8")
-            raw = build(d / "s.html", attach=[d / "s.html", d / "f x" / "a.jpg"])
+            (d / "r.pdf").write_bytes(b"%PDF-1.4 fake")
+            raw = build(d / "s.html", attach=[d / "s.html", d / "f x" / "a.jpg", d / "r.pdf"])
             assert standalone(d / "s.html") == 2
             inlined = (d / "s.html").read_text(encoding="utf-8")
             assert inlined.count("data:image/jpeg;base64,") == 2 and "https://x/y.png" in inlined
             assert standalone(d / "s.html") == 0  # idempotent: data: URIs are skipped
         assert b"X-Unsent: 1" in raw
         assert b'filename="s.html"' in raw and b'filename="a.jpg"' in raw and b"multipart/mixed" in raw
+        assert b"Content-Type: application/pdf" in raw and b'filename="r.pdf"' in raw
         assert raw.count(b"Content-ID:") == 1  # same image used twice -> attached once
         assert b"https://x/y.png" in raw and b"f%20x/a.jpg" not in raw.split(b"Content-ID")[0]
         print("selftest ok")

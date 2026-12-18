@@ -1,0 +1,455 @@
+"""Meeting report: one meeting JSON in, the full report (HTML + PDF), the plain copy and the recap mail out.
+
+Usage: report.py <meeting.json> [--out DIR] [--stem NAME] [--no-pdf] [--mail-font NAME]
+       report.py --selftest
+Writes, next to the JSON (or in --out), with <stem> = the JSON's name without "_meeting":
+  <stem>_detailed.html   full report, opened in a browser (report_template.html)
+  <stem>_report.pdf      the same report as an A4 PDF (headless Edge or Chrome, no paid service)
+  <stem>_plain.html      the same content with no design, to copy into Word or a mail
+  <stem>_executive.html  the recap mail body (email_template.html); make_email.py turns it into a .eml draft
+
+Whoever writes the summary (the app's Claude run, or a bot from notes in chat) fills only the JSON (schema in SKILL.md);
+this file draws it, so every report has the same structure and look. Text fields are plain text: HTML is escaped.
+Two marks are allowed in text: **bold** and !!red!! (red only for urgent items or numbers that got worse).
+"""
+import argparse
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+SETTINGS = HERE / "settings.local.json"  # optional, never in git: {"mail_font": "...", "mail_size_pt": 14}
+MAIL_FONT, MAIL_PT = "Arial", 14  # a font every PC and Mac has; the mail is never smaller than 14 pt
+MAX_TOPIC_COLORS = 5
+PRIORITY = ("critical", "high", "medium")
+TYPES = {"th": {"visit": "เยี่ยมลูกค้า / ลงพื้นที่", "finance": "งบประมาณ / การเงิน", "project": "ติดตามโครงการ",
+                "strategy": "กลยุทธ์", "general": "ประชุมทีม"},
+         "en": {"visit": "Customer / field visit", "finance": "Budget / finance", "project": "Project follow-up",
+                "strategy": "Strategy", "general": "Team meeting"}}
+L = {
+    "th": dict(report="รายงานการประชุม", toc="สารบัญ", sample="ตัวอย่างสมมติ", purpose="วัตถุประสงค์", date="วันที่", time="เวลา",
+               who="ผู้เข้าร่วม", source="ที่มา", strip="เรื่องราวของการประชุม", summary="บทสรุปผู้บริหาร",
+               urgent="ต้องทำด่วน", decisions="การตัดสินใจและสิ่งที่ต้องทำ", decided="สิ่งที่ตัดสินใจแล้ว",
+               none_decided="ยังไม่มีการตัดสินใจ", actions="สิ่งที่ต้องทำ", pri="ความเร่งด่วน", task="งาน", owner="ผู้รับผิดชอบ",
+               due="กำหนดเสร็จ", blank="ต้องถามเพิ่ม", ask="ยังต้องถาม", no_owner="ใครรับผิดชอบ", no_due="เสร็จเมื่อไหร่",
+               direction="ทิศทาง", risks="ความเสี่ยง", questions="คำถามที่ยังค้าง", topic="หัวข้อ", section="ส่วนที่",
+               pri_note="ระดับความเร่งด่วนเป็นข้อเสนอของผู้สรุป", lv_high="สูง", lv_medium="กลาง", lv_low="ต่ำ",
+               labels={"critical": "Critical", "high": "High", "medium": "Medium"}),
+    "en": dict(report="Meeting report", toc="Contents", sample="Fictional sample", purpose="Purpose", date="Date", time="Time",
+               who="Attendees", source="Source", strip="The meeting in brief", summary="Executive summary",
+               urgent="Urgent", decisions="Decisions and actions", decided="Decided", none_decided="No decision yet",
+               actions="Actions", pri="Priority", task="Action", owner="Owner", due="Due", blank="To be confirmed",
+               ask="Still to ask", no_owner="who owns it", no_due="by when", direction="Direction", risks="Risks",
+               questions="Open questions", topic="Topic", section="Part", pri_note="Priority labels are the writer's suggestion",
+               lv_high="High", lv_medium="Medium", lv_low="Low",
+               labels={"critical": "Critical", "high": "High", "medium": "Medium"}),
+}
+ML = {  # mail labels; the mail's own words (greeting name, thanks, points) come from the JSON
+    "en": dict(dear="Dear", key="Key points", next="Next steps", num="#", action="Action", owner="Owner", timeline="Timeline",
+               blank="To be confirmed", attach="The full report is attached as a PDF and as a web page (HTML)."),
+    "th": dict(dear="เรียน", key="ประเด็นสำคัญ", next="ขั้นตอนต่อไป", num="#", action="สิ่งที่ต้องทำ", owner="ผู้รับผิดชอบ",
+               timeline="กำหนดเวลา", blank="ต้องยืนยัน", attach="รายงานฉบับเต็มอยู่ในไฟล์แนบ ทั้งแบบ PDF และหน้าเว็บ (HTML)"),
+}
+MAIL_WORDS_NEVER = re.compile(r"^\s*hi\b|hope you are doing well|hope this (e-?mail|message) finds you|\baligned\b", re.I | re.M)
+
+
+def esc(s) -> str:
+    return html.escape(str(s if s is not None else ""), quote=True)
+
+
+def text(s) -> str:
+    """Escaped text with the two allowed marks: **bold** and !!red!!."""
+    t = esc(s)
+    t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
+    return re.sub(r"!!(.+?)!!", r'<span class="down">\1</span>', t)
+
+
+def plain_marks(s) -> str:
+    """The same marks for the plain copy and the mail: inline styles, no classes."""
+    t = esc(s)
+    t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
+    return re.sub(r"!!(.+?)!!", r'<span style="color:#C62828;font-weight:bold">\1</span>', t)
+
+
+def no_marks(s) -> str:
+    return re.sub(r"\*\*(.+?)\*\*|!!(.+?)!!", lambda m: m.group(1) or m.group(2), str(s or ""))
+
+
+class Meeting:
+    def __init__(self, d: dict):
+        self.d = d
+        self.lang = d.get("lang", "th") if d.get("lang") in L else "th"
+        self.l = L[self.lang]
+        self.topics = d.get("topics") or []
+        self.color = {}
+        for i, t in enumerate(self.topics):
+            t.setdefault("id", f"t{i + 1}")
+            self.color[t["id"]] = i % MAX_TOPIC_COLORS + 1  # one color per topic; a 6th topic repeats the first color
+        order = {p: i for i, p in enumerate(PRIORITY)}
+        self.actions = sorted(d.get("actions") or [], key=lambda a: order.get(a.get("priority"), len(PRIORITY)))
+
+    # --- shared pieces -------------------------------------------------------------------------
+    def strip_topics(self) -> list:
+        """3 to 5 topics: a shorter or one-topic meeting has no strip (it would only repeat the header)."""
+        n = len(self.topics)
+        return self.topics if 3 <= n <= 5 and self.d.get("strip", True) else []
+
+    def blanks(self) -> list[str]:
+        """The "still to ask" list: every action with no owner or no date, then the writer's own extra asks."""
+        out = []
+        for a in self.actions:
+            miss = [w for k, w in (("owner", self.l["no_owner"]), ("due", self.l["no_due"])) if not a.get(k)]
+            if miss:
+                out.append(f"{no_marks(a.get('task'))}: {' / '.join(miss)}?")
+        return out + list(self.d.get("still_to_ask") or [])
+
+    def tag(self, topic_id) -> str:
+        n = self.color.get(topic_id)
+        t = next((t for t in self.topics if t["id"] == topic_id), None)
+        return f' <span class="tag c{n}">{esc(t.get("short") or t.get("title"))}</span>' if n and t else ""
+
+    # --- the full report -------------------------------------------------------------------------
+    def header(self) -> str:
+        d, l = self.d, self.l
+        kind = TYPES[self.lang].get(d.get("type"), d.get("type") or "")
+        sample = f'<span class="sample">{esc(l["sample"])}</span>' if d.get("sample") else ""
+        meta = [(l["date"], d.get("date")), (l["time"], d.get("time")), (l["who"], ", ".join(d.get("attendees") or [])),
+                (l["source"], d.get("source"))]
+        pills = "".join(f"<span>{esc(k)} <b>{esc(v)}</b></span>" for k, v in meta if v)
+        purpose = f'<p class="purpose"><b>{esc(l["purpose"])}:</b> {text(d["purpose"])}</p>' if d.get("purpose") else ""
+        return (f'<header class="mast"><div class="kicker">{esc(l["report"])}{" · " + esc(kind) if kind else ""}{sample}</div>\n'
+                f'<h1>{text(d.get("title"))}</h1>\n{purpose}\n<div class="meta">{pills}</div></header>')
+
+    def strip(self) -> str:
+        ts = self.strip_topics()
+        if not ts:
+            return ""
+        boxes = "".join(f'<a class="c{self.color[t["id"]]}" href="#{esc(t["id"])}"><span class="n">{i + 1}</span>'
+                        f'<b>{esc(t.get("short") or t.get("title"))}</b><small>{text(t.get("story", ""))}</small></a>'
+                        for i, t in enumerate(ts))
+        return f'<nav class="strip" aria-label="{esc(self.l["strip"])}">{boxes}</nav>'
+
+    def section(self, sid, no, title, body, cls="", band="", unit="") -> str:
+        u = f'<span class="unit">{esc(unit)}</span>' if unit else ""
+        return (f'<section id="{esc(sid)}" class="{cls}"><div class="band {band}"><span class="no">{esc(no)}</span>'
+                f'<h2>{text(title)}</h2>{u}</div>\n<div class="body">{body}</div></section>')
+
+    def summary(self) -> str:
+        d, l = self.d, self.l
+        parts = []
+        for p in d.get("summary") or []:
+            n = self.color.get(p.get("topic"))
+            parts.append(f'<li class="{"t%d" % n if n else ""}"><b>{text(p.get("label"))}</b>{text(p.get("text"))}</li>')
+        body = f'<p class="takeaway">{text(d.get("takeaway"))}</p>' + (f'<ol class="parts">{"".join(parts)}</ol>' if parts else "")
+        crit = [a for a in self.actions if a.get("priority") == "critical"]
+        if crit:
+            items = "".join(f"<li>{text(a.get('task'))} · {esc(a.get('owner') or l['blank'])} · {esc(a.get('due') or l['blank'])}</li>"
+                            for a in crit)
+            body += f'<div class="urgent"><div class="h">{esc(l["urgent"])}</div><ul>{items}</ul></div>'
+        return self.section("s1", f"01 · {l['summary']}", d.get("summary_title") or l["summary"], body)
+
+    def decisions(self) -> str:
+        l = self.l
+        dec = self.d.get("decisions") or []
+        body = f"<h3>{esc(l['decided'])}</h3>"
+        body += (f'<ol class="dec">{"".join(f"<li>{text(x.get("text"))}{self.tag(x.get("topic"))}</li>" for x in dec)}</ol>'
+                 if dec else f"<p>{esc(l['none_decided'])}</p>")
+        if self.actions:
+            blank = f'<span class="blank">{esc(l["blank"])}</span>'
+            rows = "".join(f'<tr><td><span class="pri {esc(a.get("priority", "medium"))}">'
+                           f'{esc(l["labels"].get(a.get("priority"), a.get("priority") or ""))}</span></td>'
+                           f'<td>{text(a.get("task"))}{self.tag(a.get("topic"))}</td><td>{esc(a["owner"]) if a.get("owner") else blank}</td>'
+                           f'<td class="due">{esc(a["due"]) if a.get("due") else blank}</td></tr>' for a in self.actions)
+            body += (f"<h3>{esc(l['actions'])}</h3><div class=\"tbl\"><table><thead><tr><th>{esc(l['pri'])}</th><th>{esc(l['task'])}</th>"
+                     f"<th>{esc(l['owner'])}</th><th>{esc(l['due'])}</th></tr></thead><tbody>{rows}</tbody></table></div>"
+                     f'<p class="src">{esc(l["pri_note"])}</p>')
+        asks = self.blanks()
+        if asks:
+            body += f'<div class="ask"><div class="h">{esc(l["ask"])}</div><ol>{"".join(f"<li>{text(a)}</li>" for a in asks)}</ol></div>'
+        return self.section("s2", f"02 · {l['decisions']}", self.d.get("decisions_title") or l["decisions"], body)
+
+    def block(self, b: dict) -> str:
+        if "h" in b:
+            return f"<h3>{text(b['h'])}</h3>"
+        if "facts" in b:
+            lis = "".join(f"<li>{'<b>' + text(f['b']) + ':</b> ' if f.get('b') else ''}{text(f.get('t'))}"
+                          + (f"<ul>{''.join(f'<li>{text(s)}</li>' for s in f['sub'])}</ul>" if f.get("sub") else "") + "</li>"
+                          for f in (x if isinstance(x, dict) else {"t": x} for x in b["facts"]))
+            return f'<ul class="facts">{lis}</ul>'
+        if "profile" in b:
+            return f'<dl class="profile">{"".join(f"<dt>{esc(k)}</dt><dd>{text(v)}</dd>" for k, v in b["profile"])}</dl>'
+        if "kpis" in b:
+            return '<div class="kpis">' + "".join(
+                f'<div class="kpi{" alert" if k.get("alert") else ""}"><div class="k">{esc(k.get("k"))}</div><b>{esc(k.get("v"))}</b>'
+                f'<div class="d">{text(k.get("d", ""))}</div></div>' for k in b["kpis"]) + "</div>"
+        if "table" in b:
+            t = b["table"]
+            right = set(t.get("right") or [])
+            head = "".join(f'<th{" class=r" if i in right else ""}>{esc(c)}</th>' for i, c in enumerate(t.get("cols") or []))
+            rows = "".join(f'<tr{" class=hl" if r in (t.get("hl") or []) else ""}>'
+                           + "".join(f'<td{" class=r" if i in right else ""}>{text(c)}</td>' for i, c in enumerate(row)) + "</tr>"
+                           for r, row in enumerate(t.get("rows") or []))
+            return f'<div class="tbl"><table><thead><tr>{head}</tr></thead><tbody>{rows}</tbody></table></div>'
+        if "note" in b:
+            return f'<div class="note{" red" if b.get("red") else ""}">{text(b["note"])}</div>'
+        if "src" in b:
+            return f'<p class="src">{esc(self.l["source"])}: {text(b["src"])}</p>'
+        if "p" in b:
+            return f"<p>{text(b['p'])}</p>"
+        if "img" in b:  # a slide frame, relative to the JSON; make_email.py --standalone inlines it
+            return (f'<figure><img src="{esc(b["img"])}" alt="{esc(no_marks(b.get("cap", "")))}" loading="lazy">'
+                    f'<figcaption>{text(b.get("cap", ""))}</figcaption></figure>')
+        raise ValueError(f"unknown block: {sorted(b)}")
+
+    def topic(self, i: int, t: dict) -> str:
+        n = self.color[t["id"]]
+        body = "".join(self.block(b) for b in t.get("blocks") or [])
+        if t.get("direction"):
+            body += f'<div class="dir"><span class="h">{esc(self.l["direction"])}</span><p>{text(t["direction"])}</p></div>'
+        no = f"{i + 3:02d} · {t.get('short') or self.l['topic']}"
+        return self.section(t["id"], no, t.get("title"), body, cls=f"t{n}", band=f"c{n}", unit=t.get("unit", ""))
+
+    def tail(self) -> str:
+        l, out, k = self.l, [], len(self.topics) + 3
+        risks = self.d.get("risks") or []
+        if risks:
+            lv = {"high": l["lv_high"], "medium": l["lv_medium"], "low": l["lv_low"]}
+            cards = "".join(f'<div class="{"hi" if r.get("level") == "high" else ""}"><span class="lvl">{esc(lv.get(r.get("level"), ""))}'
+                            f'</span><strong>{text(r.get("title"))}</strong>{text(r.get("text"))}</div>' for r in risks)
+            out.append(self.section("sr", f"{k:02d} · {l['risks']}", self.d.get("risks_title") or l["risks"], f'<div class="risks">{cards}</div>'))
+            k += 1
+        qs = self.d.get("questions") or []
+        if qs:
+            out.append(self.section("sq", f"{k:02d} · {l['questions']}", self.d.get("questions_title") or l["questions"],
+                                    f'<ol class="q">{"".join(f"<li>{text(q)}</li>" for q in qs)}</ol>'))
+        return "\n".join(out)
+
+    def toc(self) -> str:
+        l = self.l
+        items = [("s1", l["summary"], ""), ("s2", l["decisions"], "")]
+        items += [(t["id"], t.get("short") or t.get("title"), f"c{self.color[t['id']]}") for t in self.topics]
+        items += [("sr", l["risks"], "")] if self.d.get("risks") else []
+        items += [("sq", l["questions"], "")] if self.d.get("questions") else []
+        return "\n".join(f'    <li><a href="#{esc(i)}"><i class="{c}"></i>{esc(n)}</a></li>' for i, n, c in items)
+
+    def detailed(self) -> str:
+        page = (HERE / "report_template.html").read_text(encoding="utf-8")
+        body = "\n".join([self.summary(), self.decisions(), *(self.topic(i, t) for i, t in enumerate(self.topics)), self.tail()])
+        fill = {"LANG": self.lang, "TITLE": esc(no_marks(self.d.get("title"))), "TOC_LABEL": esc(self.l["toc"]), "TOC": self.toc(),
+                "HEADER": self.header(), "STRIP": self.strip(), "BODY": body, "FOOTER": text(self.d.get("sources", ""))}
+        return re.sub(r"\{\{([A-Z_]+)\}\}", lambda m: fill[m.group(1)], page)
+
+    # --- the plain copy: same content, no design ---------------------------------------------------
+    def plain(self) -> str:
+        d, l = self.d, self.l
+        h2 = 'style="font-size:18px;margin:22px 0 8px;border-bottom:1px solid #999;padding-bottom:3px"'
+        t = 'border="1" cellpadding="6" cellspacing="0" style="border-collapse:collapse;font-size:14px"'
+        ul = lambda xs: "<ul>" + "".join(f"<li>{plain_marks(x)}</li>" for x in xs) + "</ul>"
+        out = [f"<h1 style=\"font-size:22px\">{plain_marks(d.get('title'))}</h1>"]
+        meta = [(l["purpose"], d.get("purpose")), (l["date"], d.get("date")), (l["time"], d.get("time")),
+                (l["who"], ", ".join(d.get("attendees") or [])), (l["source"], d.get("source"))]
+        out.append("<p>" + "<br>".join(f"<b>{esc(k)}:</b> {plain_marks(v)}" for k, v in meta if v) + "</p>")
+        out.append(f"<h2 {h2}>1. {esc(l['summary'])}</h2><p><b>{plain_marks(d.get('takeaway'))}</b></p>")
+        out.append("<ol>" + "".join(f"<li><b>{plain_marks(p.get('label'))}</b> {plain_marks(p.get('text'))}</li>"
+                                    for p in d.get("summary") or []) + "</ol>")
+        out.append(f"<h2 {h2}>2. {esc(l['decisions'])}</h2><p><b>{esc(l['decided'])}</b></p>")
+        out.append("<ol>" + "".join(f"<li>{plain_marks(x.get('text'))}</li>" for x in d.get("decisions") or []) + "</ol>"
+                   if d.get("decisions") else f"<p>{esc(l['none_decided'])}</p>")
+        if self.actions:
+            rows = "".join(f"<tr><td>{esc(l['labels'].get(a.get('priority'), ''))}</td><td>{plain_marks(a.get('task'))}</td>"
+                           f"<td>{esc(a.get('owner') or l['blank'])}</td><td>{esc(a.get('due') or l['blank'])}</td></tr>"
+                           for a in self.actions)
+            out.append(f"<table {t}><tr><th>{esc(l['pri'])}</th><th>{esc(l['task'])}</th><th>{esc(l['owner'])}</th>"
+                       f"<th>{esc(l['due'])}</th></tr>{rows}</table><p><i>{esc(l['pri_note'])}</i></p>")
+        if self.blanks():
+            out.append(f"<p><b>{esc(l['ask'])}</b></p>" + ul(self.blanks()))
+        for i, tp in enumerate(self.topics):
+            out.append(f"<h2 {h2}>{i + 3}. {plain_marks(tp.get('title'))}</h2>")
+            for b in tp.get("blocks") or []:
+                if "h" in b:
+                    out.append(f"<p><b>{plain_marks(b['h'])}</b></p>")
+                elif "facts" in b:
+                    out.append("<ul>" + "".join(
+                        f"<li>{'<b>' + plain_marks(f['b']) + ':</b> ' if f.get('b') else ''}{plain_marks(f.get('t'))}"
+                        + (ul(f["sub"]) if f.get("sub") else "") + "</li>"
+                        for f in (x if isinstance(x, dict) else {"t": x} for x in b["facts"])) + "</ul>")
+                elif "profile" in b:
+                    out.append(ul(f"**{k}:** {v}" for k, v in b["profile"]))
+                elif "kpis" in b:
+                    out.append(ul(f"{k.get('k')}: **{k.get('v')}** {k.get('d', '')}" for k in b["kpis"]))
+                elif "table" in b:
+                    tb = b["table"]
+                    out.append(f"<table {t}><tr>" + "".join(f"<th>{esc(c)}</th>" for c in tb.get("cols") or []) + "</tr>"
+                               + "".join("<tr>" + "".join(f"<td>{plain_marks(c)}</td>" for c in r) + "</tr>" for r in tb.get("rows") or [])
+                               + "</table>")
+                elif "note" in b or "p" in b:
+                    out.append(f"<p>{plain_marks(b.get('note') or b.get('p'))}</p>")
+                elif "src" in b:
+                    out.append(f"<p><i>{esc(l['source'])}: {plain_marks(b['src'])}</i></p>")
+                elif "img" in b:
+                    out.append(f'<p><img src="{esc(b["img"])}" width="680" alt="" style="width:100%;max-width:680px"><br>'
+                               f'<i>{plain_marks(b.get("cap", ""))}</i></p>')
+            if tp.get("direction"):
+                out.append(f"<p><b>{esc(l['direction'])}:</b> {plain_marks(tp['direction'])}</p>")
+        k = len(self.topics) + 3
+        if d.get("risks"):
+            out.append(f"<h2 {h2}>{k}. {esc(l['risks'])}</h2>" + ul(f"**{r.get('title')}** {r.get('text')}" for r in d["risks"]))
+            k += 1
+        if d.get("questions"):
+            out.append(f"<h2 {h2}>{k}. {esc(l['questions'])}</h2>" + "<ol>" + "".join(f"<li>{plain_marks(q)}</li>" for q in d["questions"]) + "</ol>")
+        if d.get("sources"):
+            out.append(f"<p><i>{plain_marks(d['sources'])}</i></p>")
+        return (f'<!doctype html><html lang="{self.lang}"><head><meta charset="utf-8"><title>{esc(no_marks(d.get("title")))}</title></head>'
+                f'<body style="font-family:Tahoma,\'Leelawadee UI\',sans-serif;font-size:15px;line-height:1.6;max-width:820px;margin:24px">'
+                + "\n".join(out) + "</body></html>")
+
+    # --- the recap mail ------------------------------------------------------------------------------
+    def mail(self, font: str = MAIL_FONT, pt: int = MAIL_PT) -> str:
+        m = self.d.get("mail") or {}
+        lang = m.get("lang", "en") if m.get("lang") in ML else "en"
+        ml = ML[lang]
+        pt = max(int(pt), MAIL_PT)
+        steps = m.get("next_steps") or [{"action": no_marks(a.get("task")), "owner": a.get("owner"), "timeline": a.get("due")}
+                                        for a in self.actions]
+        cell = f"border:1px solid #BFC5CE;padding:6px 8px;font-size:{pt}pt;vertical-align:top"
+        rows = "".join(f'<tr><td style="{cell}">{i + 1}</td><td style="{cell}">{plain_marks(s.get("action"))}</td>'
+                       f'<td style="{cell}">{esc(s.get("owner") or ml["blank"])}</td>'
+                       f'<td style="{cell}">{esc(s.get("timeline") or ml["blank"])}</td></tr>' for i, s in enumerate(steps))
+        head = "".join(f'<th align="left" style="{cell};background:#EEF0F3">{esc(x)}</th>'
+                       for x in (ml["num"], ml["action"], ml["owner"], ml["timeline"]))
+        sections = "".join(
+            f'<p style="margin:14px 0 4px"><b>{i + 1}. {plain_marks(s.get("label"))}</b></p>'
+            f'<ul style="margin:0 0 6px;padding-left:22px">{"".join(f"<li>{plain_marks(p)}</li>" for p in s.get("points") or [])}</ul>'
+            for i, s in enumerate(m.get("sections") or []))
+        fill = {"LANG": lang, "SUBJECT": esc("Meeting Recap: " + no_marks(m.get("topic") or self.d.get("title"))),
+                "FONT": esc(font), "PT": str(pt), "DEAR": esc(ml["dear"]), "TO": esc(m.get("to", "")),
+                "THANKS": plain_marks(m.get("thanks", "")), "KEY_LABEL": esc(ml["key"]),
+                "KEY_POINTS": "".join(f"<li>{plain_marks(p)}</li>" for p in m.get("key_points") or []),
+                "SECTIONS": sections, "NEXT_LABEL": esc(ml["next"]), "NEXT_HEAD": head, "NEXT_ROWS": rows,
+                "CLOSING": plain_marks(m.get("closing") or ml["attach"])}
+        page = (HERE / "email_template.html").read_text(encoding="utf-8")
+        return re.sub(r"\{\{([A-Z_]+)\}\}", lambda x: fill[x.group(1)], page)
+
+
+def mail_problems(mail_html: str) -> list[str]:
+    """The user's mail rules that a writer can break: never "Hi", "I hope you are doing well" or "aligned"."""
+    body = re.sub(r"<[^>]+>", " ", html.unescape(mail_html))
+    return [f"mail says {m.group(0).strip()!r}" for m in MAIL_WORDS_NEVER.finditer(body)]
+
+
+def browser() -> str | None:
+    """Edge or Chrome for the PDF; MEETING_PDF_BROWSER overrides. Windows and Mac paths."""
+    env = os.environ.get("MEETING_PDF_BROWSER")
+    cands = [env] if env else []
+    for base in (os.environ.get("PROGRAMFILES(X86)"), os.environ.get("PROGRAMFILES"), os.environ.get("LOCALAPPDATA")):
+        if base:
+            cands += [Path(base) / "Microsoft/Edge/Application/msedge.exe", Path(base) / "Google/Chrome/Application/chrome.exe"]
+    cands += ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"]
+    cands += [shutil.which(n) for n in ("msedge", "google-chrome", "chromium", "chrome")]
+    return next((str(c) for c in cands if c and Path(c).is_file()), None)
+
+
+def to_pdf(src: Path, pdf: Path) -> bool:
+    """Print the report to an A4 PDF with a headless browser on its own empty profile (never the user's)."""
+    exe = browser()
+    if not exe:
+        print("PDF skipped: no Edge or Chrome found (set MEETING_PDF_BROWSER)")
+        return False
+    with tempfile.TemporaryDirectory() as prof:
+        cmd = [exe, "--headless=new", "--disable-gpu", "--no-first-run", f"--user-data-dir={prof}", "--no-pdf-header-footer",
+               "--virtual-time-budget=8000", f"--print-to-pdf={pdf}", src.resolve().as_uri()]
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        subprocess.run(cmd, capture_output=True, timeout=180, creationflags=flags)
+    ok = pdf.is_file() and pdf.stat().st_size > 1000
+    print(f"PDF: {pdf}" if ok else f"PDF failed: {pdf} not written")
+    return ok
+
+
+def settings() -> dict:
+    try:
+        return json.loads(SETTINGS.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def build(src: Path, out: Path | None = None, stem: str | None = None, pdf: bool = True, font: str | None = None) -> dict:
+    d = json.loads(src.read_text(encoding="utf-8"))
+    out = out or src.parent
+    stem = stem or re.sub(r"_meeting$", "", src.stem)
+    m = Meeting(d)
+    s = settings()
+    files = {"detailed": out / f"{stem}_detailed.html", "plain": out / f"{stem}_plain.html", "mail": out / f"{stem}_executive.html"}
+    files["detailed"].write_text(m.detailed(), encoding="utf-8")
+    files["plain"].write_text(m.plain(), encoding="utf-8")
+    mail = m.mail(font or s.get("mail_font", MAIL_FONT), s.get("mail_size_pt", MAIL_PT))
+    files["mail"].write_text(mail, encoding="utf-8")
+    for p in mail_problems(mail):
+        print(f"WARNING: {p} (the user's mail rule: never use it)")
+    if pdf and to_pdf(files["detailed"], out / f"{stem}_report.pdf"):
+        files["pdf"] = out / f"{stem}_report.pdf"
+    n = len(m.strip_topics())
+    print(f"Report: {files['detailed']}  ({len(m.topics)} topics, {'strip of ' + str(n) if n else 'no strip'}, "
+          f"{len(m.actions)} actions, {len(m.blanks())} still to ask)")
+    return files
+
+
+def selftest():
+    d = {"title": "ทดสอบ <x>", "type": "visit", "date": "1 ม.ค.", "attendees": ["ก", "ข"], "purpose": "p", "sample": True,
+         "takeaway": "สรุป **หลัก** !!แย่ลง!!", "summary": [{"label": "a", "text": "b", "topic": "t2"}],
+         "decisions": [{"text": "d1", "topic": "t1"}],
+         "actions": [{"priority": "medium", "task": "m", "owner": "ก", "due": "2 ม.ค."}, {"priority": "critical", "task": "c"},
+                     {"priority": "high", "task": "h", "owner": "ข"}],
+         "topics": [{"short": f"T{i}", "title": f"title {i}", "story": "s", "blocks": [{"facts": ["f", {"b": "x", "t": "y", "sub": ["z"]}]},
+                    {"table": {"cols": ["a", "b"], "rows": [["1", "2"]], "right": [1]}}, {"profile": [["k", "v"]]},
+                    {"kpis": [{"k": "k", "v": "1"}]}, {"note": "n", "red": True}, {"src": "s"}, {"h": "h"}, {"p": "p"},
+                    {"img": "a b/x.jpg", "cap": "c"}],
+                    "direction": "go"} for i in range(4)],
+         "risks": [{"level": "high", "title": "r", "text": "t"}], "questions": ["q?"], "sources": "src",
+         "mail": {"to": "Khun A", "thanks": "Thank you for your time today.", "key_points": ["k"], "sections": [{"label": "L", "points": ["p"]}]}}
+    m = Meeting(d)
+    assert [a["priority"] for a in m.actions] == ["critical", "high", "medium"]
+    assert m.blanks() == ["c: ใครรับผิดชอบ / เสร็จเมื่อไหร่?", "h: เสร็จเมื่อไหร่?"], m.blanks()
+    page = m.detailed()
+    assert "{{" not in page and "&lt;x&gt;" in page and "<b>หลัก</b>" in page and 'class="down">แย่ลง' in page
+    assert page.count('<a class="c') == 4 and 'href="#t4"' in page and "ตัวอย่างสมมติ" in page
+    assert page.index('pri critical') < page.index('pri high') < page.index('pri medium')
+    assert '<img src="a b/x.jpg"' in page and '<img src="a b/x.jpg"' in m.plain()
+    assert page.count('class="blank"') == 3 and '<div class="dir">' in page
+    assert Meeting({**d, "topics": d["topics"][:2]}).strip() == "" and Meeting({**d, "topics": d["topics"] * 2}).strip() == ""
+    mail = m.mail("Arial", 10)
+    assert "{{" not in mail and "<title>Meeting Recap: ทดสอบ &lt;x&gt;</title>" in mail and "font-size:14pt" in mail
+    assert "Dear Khun A," in mail and mail.count("To be confirmed") == 3 and "<th" in mail
+    assert not mail_problems(mail) and mail_problems("<p>Hi team,</p><p>We are aligned.</p>") == ["mail says 'Hi'", "mail says 'aligned'"]
+    plain = m.plain()
+    assert "<style" not in plain and "<b>หลัก</b>" in plain and plain.count("ต้องถามเพิ่ม") == 3
+    with tempfile.TemporaryDirectory() as t:
+        j = Path(t) / "x_meeting.json"
+        j.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
+        files = build(j, pdf=False)
+        assert sorted(f.name for f in files.values()) == ["x_detailed.html", "x_executive.html", "x_plain.html"]
+    print("selftest ok")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("json")
+    ap.add_argument("--out", type=Path)
+    ap.add_argument("--stem")
+    ap.add_argument("--no-pdf", action="store_true")
+    ap.add_argument("--mail-font")
+    a = ap.parse_args()
+    src = Path(a.json.strip().strip('"')).expanduser().resolve()
+    build(src, a.out, a.stem, not a.no_pdf, a.mail_font)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--selftest"]:
+        selftest()
+    else:
+        main()
