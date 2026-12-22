@@ -77,3 +77,24 @@ jobs:
 
       - name: Re-run installer (must be idempotent and fast)
         run: powershell -NoProfile -ExecutionPolicy Bypass -File install.ps1 -NoLogin
+
+      - name: Self-update to a fake newer release (real install.ps1; user files and models must survive)
+        run: |
+          $d = "$env:USERPROFILE\.claude\skills\meeting-summary"; $py = "$d\.venv\Scripts\python.exe"
+          & $py "$d\update.py" --selftest; if ($LASTEXITCODE) { throw 'update selftest' }
+          # A zipball-shaped archive (one root folder) of this checkout, versioned 9.9.0.
+          $src = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\rel\meeting-summary-9.9.0"
+          git archive --format=tar -o "$env:RUNNER_TEMP\src.tar" HEAD; tar -xf "$env:RUNNER_TEMP\src.tar" -C $src
+          $app = "$src\skill\app.py"
+          (Get-Content -Raw -Encoding utf8 $app) -replace '(?m)^APP_VERSION = ".*"', 'APP_VERSION = "9.9.0"' | Set-Content -NoNewline -Encoding utf8 $app
+          & $py -c "import shutil,sys; shutil.make_archive(sys.argv[1], 'zip', sys.argv[2], sys.argv[3])" "$env:RUNNER_TEMP\fake" "$env:RUNNER_TEMP\rel" 'meeting-summary-9.9.0'
+          # Dummy user files the update must not touch.
+          '{"marker": "speed"}' | Set-Content -NoNewline -Encoding utf8 "$d\speed.json"
+          '{"report_font": "Marker Font"}' | Set-Content -NoNewline -Encoding utf8 "$d\settings.local.json"
+          $model = Get-Item "$d\models\typhoon-whisper-turbo\model.bin"; $stamp = $model.LastWriteTimeUtc
+          & $py "$d\update.py" --install "$env:RUNNER_TEMP\fake.zip" $d v9.9.0; if ($LASTEXITCODE) { throw "update exit $LASTEXITCODE" }
+          if (-not (Select-String -Quiet '^APP_VERSION = "9.9.0"' "$d\app.py")) { throw 'app.py not updated' }
+          if ((Get-Content -Raw "$d\speed.json") -ne '{"marker": "speed"}') { throw 'speed.json changed' }
+          if ((Get-Content -Raw "$d\settings.local.json") -ne '{"report_font": "Marker Font"}') { throw 'settings changed' }
+          if ((Get-Item "$d\models\typhoon-whisper-turbo\model.bin").LastWriteTimeUtc -ne $stamp) { throw 'model re-downloaded' }
+          & $py "$d\app.py" --selftest; if ($LASTEXITCODE) { throw 'app selftest after update' }
