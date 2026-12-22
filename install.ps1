@@ -43,7 +43,9 @@ try {
 
     Step 2 'ติดตั้ง Python และไลบรารี (ครั้งแรกใช้เวลาหลายนาที)'
     if (-not (Have uv)) { Invoke-RestMethod https://astral.sh/uv/install.ps1 | Invoke-Expression }
-    uv venv --allow-existing --python 3.12 "$Dest\.venv"; Check 'uv venv'
+    # Keep an existing venv: the in-app updater runs this script while the app's own python(w).exe
+    # is running from it, and uv venv would try to overwrite those locked files.
+    if (-not (Test-Path "$Dest\.venv\Scripts\python.exe")) { uv venv --python 3.12 "$Dest\.venv"; Check 'uv venv' }
     uv pip install --python "$Dest\.venv\Scripts\python.exe" -r "$Dest\requirements.txt"; Check 'pip install'
 
     Step 3 'ดาวน์โหลดโมเดลถอดเสียง (~3.2 GB, มีการ์ดจอ Intel เพิ่มอีก ~3.2 GB, หลุดแล้วเปิดใหม่จะต่อจากเดิม)'
