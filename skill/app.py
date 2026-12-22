@@ -460,6 +460,7 @@ class App:
                            relief="flat", bd=0, highlightthickness=0, state="disabled", wrap="word")
         self.log.pack(fill="both")
         root.after(100, self.pump)
+        root.protocol("WM_DELETE_WINDOW", self.close)
         self.refresh_auth()
         threading.Thread(target=lambda: self.q.put(("update", updater.check(APP_VERSION))), daemon=True).start()
 
@@ -756,6 +757,12 @@ class App:
             self.upd_status.configure(text="อัปเดตไม่สำเร็จ ใช้โปรแกรมเวอร์ชันเดิมต่อได้ตามปกติ ลองกดอัปเดตใหม่ภายหลัง"
                                            " (ถ้ายังไม่ได้ ดาวน์โหลด ZIP แล้วเปิด Install.bat)", fg="#D93A3A")
             self.upd_btn.restyle("ลองอีกครั้ง", INK, "white")
+
+    def close(self):
+        if self.updating:  # closing now would kill the thread that restores the old version on failure
+            self.upd_status.configure(text="กำลังอัปเดต ห้ามปิดโปรแกรม รอสักครู่", fg="#D93A3A")
+            return
+        self.root.destroy()
 
     def restart(self):
         subprocess.Popen([sys.executable, str(HERE / "app.py")], cwd=str(HERE))

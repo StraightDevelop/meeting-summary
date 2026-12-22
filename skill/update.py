@@ -81,7 +81,7 @@ def unpack(zip_path: Path, into: Path, tag: str) -> Path:
     if len(roots) != 1:
         raise ValueError("install.ps1 + skill/app.py not found in the zip")
     found = APP_VERSION_LINE.search((roots[0] / "skill" / "app.py").read_text(encoding="utf-8"))
-    if not found or parse(found.group(1)) != parse(tag):
+    if not found or parse(tag) is None or parse(found.group(1)) != parse(tag):
         raise ValueError(f"zip has APP_VERSION {found and found.group(1)}, expected {tag}")
     return roots[0]
 
@@ -94,6 +94,12 @@ def installer_cmd(root: Path, dest: Path) -> list:
 def install(zip_path: Path, dest: Path, tag: str, log=print, cmd=installer_cmd) -> bool:
     """Run the release's installer over dest. On any failure, put back every program file it replaced
     (user files are never touched either way) and return False, so the old version keeps working."""
+    def say(text):  # logging must never turn a good install into a rollback, or stop a rollback
+        try:
+            log(text)
+        except Exception:
+            pass
+
     work = Path(tempfile.mkdtemp(prefix="ms-update-"))
     backup, added = work / "backup", []
     try:
@@ -108,16 +114,16 @@ def install(zip_path: Path, dest: Path, tag: str, log=print, cmd=installer_cmd) 
                     added.append(dest / rel)
         p = subprocess.run(cmd(root, dest), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                            encoding="utf-8", errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-        log(p.stdout)
+        say(p.stdout)
         if p.returncode:
             raise RuntimeError(f"installer exit {p.returncode}")
         return True
     except Exception as e:
-        log(f"update failed: {e!r}")
         if backup.exists():
             shutil.copytree(backup, dest, dirs_exist_ok=True)
         for f in added:
             f.unlink(missing_ok=True)
+        say(f"update failed: {e!r}")
         return False
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -196,6 +202,14 @@ def _selftest():
     assert not install(got, d, "v9.9.1", logs.append, fake_installer(0))
     assert (d / "app.py").read_text() == files["app.py"]
 
+    def broken_log(text):  # e.g. a cp1252 console that can't print the installer's Thai output
+        raise UnicodeEncodeError("charmap", text, 0, 1, "can't encode")
+
+    d, files = install_dir()  # a log that fails must not undo a good install...
+    assert install(got, d, "v9.9.0", broken_log, fake_installer(0)) and "9.9.0" in (d / "app.py").read_text()
+    d, files = install_dir()  # ...nor stop a rollback
+    assert not install(got, d, "v9.9.0", broken_log, fake_installer(1)) and (d / "app.py").read_text() == files["app.py"]
+
     evil = tmp / "evil.zip"
     with zipfile.ZipFile(evil, "w") as z:
         z.writestr("../escape.py", "x")
@@ -207,4 +221,5 @@ def _selftest():
 if __name__ == "__main__" and sys.argv[1:] == ["--selftest"]:
     _selftest()
 elif __name__ == "__main__" and sys.argv[1:2] == ["--install"]:  # CI: update.py --install <zip> <dest> <tag>
+    sys.stdout.reconfigure(errors="replace")  # Windows consoles (cp1252) can't print the installer's Thai text
     sys.exit(0 if install(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4]) else 1)
