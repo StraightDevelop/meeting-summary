@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
@@ -18,7 +19,9 @@ from pathlib import Path
 from tkinter import filedialog, messagebox
 from tkinter import font as tkfont
 
-APP_VERSION = "1.4.0"  # bump with every release and add a line under "เวอร์ชัน" in README.md
+import update as updater
+
+APP_VERSION = "1.5.0"  # bump with every release and add a line under "เวอร์ชัน" in README.md
 HERE = Path(__file__).resolve().parent
 PY = HERE / ".venv" / "Scripts" / "python.exe"
 SPEED = HERE / "speed.json"  # this machine's measured transcription speed + Claude minutes, for the estimate
@@ -348,6 +351,30 @@ class Steps(tk.Canvas):
             self.create_text(lx, y + r + px(31), text=self.times[i], anchor=anchor, font=font(8), fill=MUTED)
 
 
+class Bar(tk.Canvas):
+    """Thin progress bar: set(frac) fills it; set(None) shows a block sliding back and forth (size unknown)."""
+
+    def __init__(self, parent):
+        super().__init__(parent, bg=parent["bg"], highlightthickness=0, bd=0, height=px(6))
+        self.frac, self.t = 0.0, 0
+        self.bind("<Configure>", lambda e: self.draw())
+
+    def set(self, frac):
+        self.frac = frac
+        self.draw()
+
+    def draw(self):
+        self.delete("all")
+        w, h = self.winfo_width(), self.winfo_height()
+        rrect(self, 0, 0, w - 1, h - 1, h / 2, TRACK)
+        if self.frac is None:
+            self.t += 1
+            x = (w * 0.75) * (1 - abs(self.t % 40 - 20) / 20)
+            rrect(self, x, 0, x + w * 0.25, h - 1, h / 2, INK)
+        elif self.frac > 0:
+            rrect(self, 0, 0, max(h, (w - 1) * min(self.frac, 1)), h - 1, h / 2, INK)
+
+
 def link(parent, text, command) -> tk.Label:
     lbl = tk.Label(parent, text=text, font=font(9), bg=parent["bg"], fg=MUTED, cursor="hand2")
     lbl.base = MUTED  # colour to return to after hover; callers may change it
@@ -363,6 +390,7 @@ class App:
         SCALE = root.winfo_fpixels("1i") / 96
         self.root, self.q, self.files, self.creeping = root, queue.Queue(), [], False
         self.account, self.running = None, False  # account: None until the first status check returns
+        self.updating = False
         root.title("สรุปประชุม")
         if (HERE / "icon.ico").exists():
             root.iconbitmap(default=str(HERE / "icon.ico"))
@@ -372,7 +400,8 @@ class App:
         page = tk.Frame(root, bg=BG)
         page.pack(fill="both", expand=True, padx=px(24), pady=(px(16), px(14)))
 
-        head = tk.Frame(page, bg=BG)
+        self.page = page
+        self.head = head = tk.Frame(page, bg=BG)
         head.pack(fill="x", pady=(0, px(10)))
         tk.Label(head, text="สรุปประชุม", font=font(18, "bold"), bg=BG, fg=INK).pack(side="left")
         acct = tk.Frame(head, bg=BG)
@@ -432,6 +461,7 @@ class App:
         self.log.pack(fill="both")
         root.after(100, self.pump)
         self.refresh_auth()
+        threading.Thread(target=lambda: self.q.put(("update", updater.check(APP_VERSION))), daemon=True).start()
 
     # --- UI-thread side ---------------------------------------------------------------------
     # --- Claude account (login is stored in the user profile, so it survives restarts) -------
@@ -533,6 +563,13 @@ class App:
                 self.steps.set(*val)
             elif kind == "auth":
                 self.show_auth(val)
+            elif kind == "update" and val:
+                self.show_update(*val)
+            elif kind == "upd":
+                self.upd_status.configure(text=val[0], fg=MUTED)
+                self.upd_bar.set(val[1])
+            elif kind == "upd_end":
+                self.update_done(val)
             elif kind == "creep":
                 self.creeping = val
             elif kind == "secs":
@@ -560,6 +597,8 @@ class App:
                 else:
                     self.steps.set(failed=True)
                     self.refresh_auth()  # a failed run is often an expired login
+        if self.updating and self.upd_bar.frac is None:
+            self.upd_bar.draw()
         if self.creeping:  # Claude gives no %; ease the bar toward 90% so it never looks stuck
             self.steps.set(frac=self.steps.frac + (0.9 - self.steps.frac) * 0.0004)
         self.root.after(100, self.pump)
@@ -651,7 +690,7 @@ class App:
         return estimate_th(*estimate(todo, speed["x"], speed.get("claude_min"))) + unknown + many
 
     def begin(self):
-        if self.running or not self.go.enabled:  # durations still loading, or a file that can't be opened
+        if self.running or self.updating or not self.go.enabled:  # durations loading, or a file that can't be opened
             return
         if self.account is not None and not self.logged_in():
             return self.auth_action()
@@ -671,6 +710,83 @@ class App:
         self.steps.reset()
         self.steps.set(0, 0)
         threading.Thread(target=self.work, args=(medias,), daemon=True).start()
+
+    # --- self-update: banner when GitHub has a newer release, one button installs it --------
+    def show_update(self, tag, url):
+        self.upd_tag, self.upd_url = tag, url
+        card = Card(self.page, "#E8F0FE", radius=16, pad=14)
+        card.pack(fill="x", pady=(0, px(12)), before=self.head)
+        row = tk.Frame(card.body, bg="#E8F0FE")
+        row.pack(fill="x")
+        tk.Label(row, text=f"มีเวอร์ชันใหม่ {tag}", font=font(11, "bold"), bg="#E8F0FE", fg=INK).pack(side="left")
+        self.upd_btn = Pill(row, "อัปเดตเลย", self.update_now, fill=INK, ink="white", dim=(TRACK, MUTED), height=36, size=10)
+        self.upd_btn.configure(width=px(150))
+        self.upd_btn.pack(side="right")
+        self.upd_bar = Bar(card.body)
+        self.upd_status = tk.Label(card.body, text="", font=font(9), bg="#E8F0FE", fg=MUTED, anchor="w", justify="left")
+        card.body.bind("<Configure>", lambda e: self.upd_status.configure(wraplength=e.width), add="+")
+        self.root.after_idle(self.keep_on_screen)
+
+    def update_now(self):
+        if not self.upd_bar.winfo_ismapped():
+            self.upd_bar.pack(fill="x", pady=(px(12), px(6)))
+            self.upd_status.pack(fill="x")
+        if self.running:
+            self.upd_status.configure(text="รอให้สรุปประชุมเสร็จก่อน แล้วค่อยกดอัปเดต", fg=INK)
+            return
+        self.updating = True
+        for b in (self.upd_btn, self.btn, self.go):
+            b.set_enabled(False)
+        self.q.put(("upd", ("กำลังดาวน์โหลด…", None)))
+        threading.Thread(target=self.work_update, daemon=True).start()
+        self.root.after_idle(self.keep_on_screen)
+
+    def update_done(self, ok: bool):
+        self.updating = False
+        self.upd_btn.set_enabled(True)
+        if ok:
+            self.upd_bar.set(1)
+            self.upd_status.configure(text="เสร็จแล้ว เปิดโปรแกรมใหม่", fg="#1E9E4A")
+            self.upd_btn.command = self.restart
+            self.upd_btn.restyle("เปิดโปรแกรมใหม่", INK, "white")
+        else:
+            self.upd_bar.set(0)
+            self.btn.set_enabled(True)
+            self.render_pending()  # puts "เริ่มสรุป" back the way it was
+            self.upd_status.configure(text="อัปเดตไม่สำเร็จ ใช้โปรแกรมเวอร์ชันเดิมต่อได้ตามปกติ ลองกดอัปเดตใหม่ภายหลัง"
+                                           " (ถ้ายังไม่ได้ ดาวน์โหลด ZIP แล้วเปิด Install.bat)", fg="#D93A3A")
+            self.upd_btn.restyle("ลองอีกครั้ง", INK, "white")
+
+    def restart(self):
+        subprocess.Popen([sys.executable, str(HERE / "app.py")], cwd=str(HERE))
+        self.root.destroy()
+
+    def work_update(self):
+        def log(text):
+            self.q.put(("log", text))
+            with open(HERE / "update.log", "a", encoding="utf-8") as f:
+                f.write(f"{time.strftime('%Y-%m-%d %H:%M')} {text}\n")
+
+        last = [-1]
+
+        def progress(done, total):
+            pct = int(done * 100 / total) if total else done >> 20  # % when GitHub sends a size, else MB
+            if pct != last[0]:
+                last[0] = pct
+                self.q.put(("upd", (f"กำลังดาวน์โหลด… {pct}%", done / total) if total else (f"กำลังดาวน์โหลด… {pct} MB", None)))
+
+        tmp = Path(tempfile.mkdtemp(prefix="ms-dl-"))
+        ok = False
+        try:
+            log(f"update {APP_VERSION} -> {self.upd_tag}")
+            zip_path = updater.download(self.upd_url, tmp / "release.zip", progress)
+            self.q.put(("upd", ("กำลังติดตั้ง… (ใช้เวลาสักครู่ ห้ามปิดโปรแกรม)", None)))
+            ok = updater.install(zip_path, HERE, self.upd_tag, log)
+        except Exception as e:
+            log(f"update failed: {e!r}")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.q.put(("upd_end", ok))
 
     # --- worker-thread side -----------------------------------------------------------------
     def work(self, medias):
