@@ -86,7 +86,7 @@ jobs:
           $src = New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\rel\meeting-summary-9.9.0"
           git archive --format=tar -o "$env:RUNNER_TEMP\src.tar" HEAD; tar -xf "$env:RUNNER_TEMP\src.tar" -C $src
           $app = "$src\skill\app.py"
-          (Get-Content -Raw -Encoding utf8 $app) -replace '(?m)^APP_VERSION = ".*"', 'APP_VERSION = "9.9.0"' | Set-Content -NoNewline -Encoding utf8 $app
+          (Get-Content -Raw -Encoding utf8 $app) -replace '(?m)^APP_VERSION = "[^"]*"', 'APP_VERSION = "9.9.0"' | Set-Content -NoNewline -Encoding utf8 $app
           & $py -c "import shutil,sys; shutil.make_archive(sys.argv[1], 'zip', sys.argv[2], sys.argv[3])" "$env:RUNNER_TEMP\fake" "$env:RUNNER_TEMP\rel" 'meeting-summary-9.9.0'
           # Dummy user files the update must not touch.
           '{"marker": "speed"}' | Set-Content -NoNewline -Encoding utf8 "$d\speed.json"
